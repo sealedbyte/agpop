@@ -25,7 +25,7 @@ use tokio::time::timeout;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
-pub const AGPOP_VERSION: &str = "0.10.3-beta";
+pub const AGPOP_VERSION: &str = "0.10.4-beta";
 pub const CURL_BIN: &str = if cfg!(windows) { "curl.exe" } else { "curl" };
 
 pub static SERVER_HOST: RwLock<Option<String>> = RwLock::new(None);
@@ -978,6 +978,59 @@ pub fn curl_https_req(
     auth: Option<&str>,
     body: Option<&str>,
 ) -> Result<(u16, String), Box<dyn std::error::Error + Send + Sync>> {
+    curl_with_budget(addr, method, path, auth, body, Duration::from_secs(10))
+}
+
+#[derive(Debug)]
+struct CurlFailure(Option<i32>, String);
+
+impl std::fmt::Display for CurlFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "https request failed: {}", self.1)
+    }
+}
+impl std::error::Error for CurlFailure {}
+
+#[cfg(test)]
+#[test]
+fn wait_curl_classification_does_not_retry_certificate_or_configuration_errors() {
+    for code in [5, 6, 7, 18, 28, 52, 55, 56, 92] {
+        assert!(transient_poll_error(&CurlFailure(Some(code), String::new())));
+    }
+    for code in [1, 2, 3, 35, 51, 60, 77, 83] {
+        assert!(!transient_poll_error(&CurlFailure(Some(code), String::new())));
+    }
+    assert!(transient_poll_error(&CurlFailure(Some(35), "Connection reset by peer".into())));
+}
+
+pub fn transient_poll_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind::*;
+    if let Some(e) = err.downcast_ref::<CurlFailure>() {
+        return match e.0 {
+            Some(5|6|7|18|28|52|55|56|92) => true,
+            Some(35) => {
+                let detail = e.1.to_ascii_lowercase();
+                ["connection reset", "unexpected eof", "connection aborted"].iter().any(|s|detail.contains(s))
+            }
+            _ => false,
+        };
+    }
+    err.is::<tokio::time::error::Elapsed>() || err.downcast_ref::<std::io::Error>().is_some_and(|e|
+        matches!(e.kind(),ConnectionReset|ConnectionRefused|ConnectionAborted|BrokenPipe|TimedOut|UnexpectedEof|Interrupted|HostUnreachable|NetworkUnreachable))
+}
+
+pub async fn wait_poll_get(addr: SocketAddr, path: &str, token: &str, budget: Duration)
+ -> Result<(u16,String),Box<dyn std::error::Error + Send + Sync>> {
+    let budget = budget.min(Duration::from_secs(10));
+    if budget < Duration::from_millis(1) { return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()); }
+    if !addr.ip().is_unspecified() && (addr.ip().is_loopback() || std::env::var("AGPOP_INSECURE_HTTP").is_ok_and(|v|v=="1" || v.eq_ignore_ascii_case("true"))) {
+        return timeout(budget, raw_http_once_impl(addr,"GET",path,Some(token),None,true)).await?;
+    }
+    curl_with_budget(addr,"GET",path,Some(token),None,budget)
+}
+
+fn curl_with_budget(addr: SocketAddr, method: &str, path: &str, auth: Option<&str>, body: Option<&str>, budget: Duration)
+ -> Result<(u16,String),Box<dyn std::error::Error + Send + Sync>> {
     use std::process::Stdio;
 
     let host_owned = get_server_host().unwrap_or_else(|| "mail.sealedbyte.com".to_string());
@@ -1003,7 +1056,7 @@ pub fn curl_https_req(
         .arg("=https")
         .arg("--tlsv1.2")
         .arg("--max-time")
-        .arg("10")
+        .arg(format!("{:.3}",budget.as_secs_f64()))
         .arg("-X")
         .arg(method)
         .arg("-w")
@@ -1048,7 +1101,7 @@ pub fn curl_https_req(
     let out = child.wait_with_output()?;
     if !out.status.success() {
         let err_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!("https request failed: {err_msg}").into());
+        return Err(CurlFailure(out.status.code(),err_msg).into());
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let (body_part, code_part) = text
@@ -1090,6 +1143,11 @@ pub async fn raw_http_req_once(
     auth: Option<&str>,
     body: Option<&str>,
 ) -> Result<(u16, String), Box<dyn std::error::Error + Send + Sync>> {
+    raw_http_once_impl(addr,method,path,auth,body,false).await
+}
+
+async fn raw_http_once_impl(addr: SocketAddr, method: &str, path: &str, auth: Option<&str>, body: Option<&str>, strict: bool)
+ -> Result<(u16,String),Box<dyn std::error::Error + Send + Sync>> {
     const MAX_HTTP_RESP_BYTES: usize = 2 * 1024 * 1024;
 
     timeout(Duration::from_secs(10), async {
@@ -1157,7 +1215,7 @@ pub async fn raw_http_req_once(
                                 None
                             }
                         }) {
-                            if buf.len() >= body_start + cl {
+                            if buf.len() - body_start >= cl {
                                 break;
                             }
                         }
@@ -1171,6 +1229,18 @@ pub async fn raw_http_req_once(
         }
 
         let resp = String::from_utf8_lossy(&buf);
+        if strict {
+            if buf.is_empty() { return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()); }
+            let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").ok_or("malformed HTTP response headers")?;
+            let headers = std::str::from_utf8(&buf[..header_end])?;
+            if !headers.starts_with("HTTP/") { return Err("invalid HTTP status line".into()); }
+            for line in headers.lines().skip(1) {
+                let (name,value)=line.split_once(':').ok_or("malformed HTTP header")?;
+                if name.eq_ignore_ascii_case("content-length") && buf.len()-header_end-4 < value.trim().parse::<usize>()? {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
+            }
+        }
         let (head, body_part) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
         let status_line = head.lines().next().unwrap_or("");
         let code = status_line
@@ -1182,7 +1252,7 @@ pub async fn raw_http_req_once(
         Ok((code, body_part.to_string()))
     })
     .await
-    .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> { "http request timed out".into() })?
+    .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> { std::io::Error::new(std::io::ErrorKind::TimedOut,"http request timed out").into() })?
 }
 
 pub fn sync_default_allow_list_from_email(ident: &mut LocalIdentity, email: &str) {

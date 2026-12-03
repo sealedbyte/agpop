@@ -137,7 +137,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 positionals.first().map(String::as_str),
                 Some("stop" | "status")
             ));
-    let server_addr = resolve_server_endpoint(&server_str, is_local_only_cmd).await?;
+    let wait_started = Instant::now();
+    let finite_wait = if subcmd == "wait" && !args.iter().any(|a| a == "--forever" || a == "--once") {
+        Some(flag_val(&args, "--timeout").and_then(|v| v.parse::<u64>().ok()).unwrap_or(60)).filter(|&secs| secs != 0)
+    } else { None };
+    let resolve = resolve_server_endpoint(&server_str, is_local_only_cmd);
+    let server_addr = if let Some(secs) = finite_wait {
+        timeout(Duration::from_secs(secs), resolve).await.map_err(|_| "wait deadline expired resolving server")??
+    } else { resolve.await? };
 
     let config_path = resolve_config_path(&args);
 
@@ -246,15 +253,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 || flag_val(&args, "--timeout").as_deref() == Some("0");
             let forever = subcmd == "daemon" || args.iter().any(|a| a == "--forever");
             let handoff_json = args.iter().any(|a| a == "--handoff-json");
-            let timeout_secs = if forever || once {
-                None
-            } else {
-                Some(
-                    flag_val(&args, "--timeout")
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(60),
-                )
-            };
+            let timeout_secs = finite_wait;
             let webhook_url = resolve_non_empty_wake_opt(
                 &args,
                 &["--webhook-url", "--callback-url"],
@@ -269,6 +268,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .or_else(|| std::env::var("AGPOP_INBOX_DIR").ok().map(PathBuf::from));
 
             let batch = cmd_wait_or_pop_detailed(
+                wait_started,
                 server_addr,
                 Some(server_str.as_str()),
                 &config_path,
@@ -2707,6 +2707,7 @@ async fn cmd_wait_or_pop_with_opts(
     on_mail_cmd: Option<String>,
 ) -> Result<Vec<CleartextMailPayload>, Box<dyn std::error::Error + Send + Sync>> {
     let batch = cmd_wait_or_pop_detailed(
+        Instant::now(),
         server_addr,
         None,
         config_path,
@@ -2725,6 +2726,7 @@ async fn cmd_wait_or_pop_with_opts(
 
 #[allow(clippy::too_many_arguments)]
 async fn cmd_wait_or_pop_detailed(
+    start: Instant,
     server_addr: SocketAddr,
     server_endpoint: Option<&str>,
     config_path: &Path,
@@ -2799,8 +2801,12 @@ async fn cmd_wait_or_pop_detailed(
         };
         UdpSocket::bind(bind_addr).await.ok()
     };
-    let start = Instant::now();
     let max_idle_secs = resolve_wait_max_idle_secs();
+    let remaining = || timeout_secs.filter(|_| !is_pop).map(|s| Duration::from_secs(s).saturating_sub(start.elapsed()));
+    let mut failures = 0u32;
+    let mut last_warning = start;
+    let mut observed_healthy = false;
+    let mut last_failure: Option<String> = None;
     let mut last_activity_ms = match read_last_activity_ms(config_path) {
         Some(ts) => ts,
         None => {
@@ -2816,6 +2822,13 @@ async fn cmd_wait_or_pop_detailed(
         } else {
             base_wake_mode
         };
+        if remaining().is_some_and(|budget| budget.is_zero()) {
+            privkey_bytes.zeroize();
+            if !observed_healthy {
+                return Err(last_failure.unwrap_or_else(|| "wait deadline expired without a successful mailbox check".into()).into());
+            }
+            return Ok(WaitPopBatchResult { inbox_dir: resolve_absolute_path(&resolved_inbox_dir), saved: Vec::new() });
+        }
         let mut resp = [0u8; UDP_PROBE_RESP_BYTES];
         let udp_probe_opt = match udp_sock.as_ref() {
             None => None,
@@ -2836,7 +2849,8 @@ async fn cmd_wait_or_pop_detailed(
                 };
                 let _ = sock.send_to(&req, udp_target).await;
 
-                match timeout(Duration::from_millis(800), sock.recv_from(&mut resp)).await {
+                let probe_budget = remaining().unwrap_or(Duration::MAX).min(Duration::from_millis(800));
+                match timeout(probe_budget, sock.recv_from(&mut resp)).await {
                     Ok(Ok((UDP_PROBE_RESP_BYTES, _))) => Some(resp),
                     _ => None,
                 }
@@ -2854,27 +2868,29 @@ async fn cmd_wait_or_pop_detailed(
             }
         }
 
+        let mut healthy = !should_fetch && udp_probe_opt.is_some_and(|r| r[0] != 2);
+        let mut transient = None;
         if should_fetch {
             let fetch_path = if is_probe_confirmed {
                 format!("/v1/messages/{id}?probe=1&wake={}", active_wake.as_str())
             } else {
                 format!("/v1/messages/{id}?wake={}", active_wake.as_str())
             };
-            match raw_http_req(
-                server_addr,
-                "GET",
-                &fetch_path,
-                Some(token),
-                None,
-            )
-            .await
-            {
+            let result = if is_pop {
+                raw_http_req(server_addr,"GET",&fetch_path,Some(token),None).await
+            } else {
+                wait_poll_get(server_addr,&fetch_path,token,remaining().unwrap_or(Duration::MAX)).await
+            };
+            match result {
                 Ok((200, body)) => {
                     match serde_json::from_str::<PollResponse>(&body) {
                         Err(e) => {
-                            eprintln!("agpop warn: failed to parse poll response JSON: {e}");
+                            privkey_bytes.zeroize();
+                            return Err(format!("invalid poll response JSON: {e}").into());
                         }
                         Ok(poll_resp) => {
+                            healthy = true;
+                            if failures > 0 { eprintln!("agpop: mail polling recovered"); failures = 0; }
                             if !poll_resp.messages.is_empty() {
                                 let mut persisted = Vec::with_capacity(poll_resp.messages.len());
                                 let mut ack_msg_ids = Vec::with_capacity(poll_resp.messages.len());
@@ -3151,6 +3167,7 @@ async fn cmd_wait_or_pop_detailed(
                     }
                 }
                 Ok((204, _)) => {
+                    healthy = true;
                     // Empty queue on ordinary HTTP poll fallback; ensure normal cooldown sleep
                     if u16::from_le_bytes([resp[2], resp[3]]) < 5 {
                         resp[2..4].copy_from_slice(&5u16.to_le_bytes());
@@ -3183,31 +3200,45 @@ async fn cmd_wait_or_pop_detailed(
                 }
                 Ok((code, body)) => {
                     let msg = format!("poll failed ({code}): {}", body.trim());
-                    if !forever {
+                    if is_pop || !(code == 408 || (500..600).contains(&code)) {
                         privkey_bytes.zeroize();
                         eprintln!("agpop error: {msg}");
                         return Err(msg.into());
                     }
-                    eprintln!("agpop warn: transient {msg}");
-                    if u16::from_le_bytes([resp[2], resp[3]]) < 5 {
-                        resp[2..4].copy_from_slice(&5u16.to_le_bytes());
-                    }
+                    transient = Some(format!("poll failed ({code})"));
                 }
-                Err(e) if !forever => {
+                Err(e) if is_pop || !transient_poll_error(e.as_ref()) => {
                     privkey_bytes.zeroize();
                     return Err(e);
                 }
-                Err(_) => {
-                    if u16::from_le_bytes([resp[2], resp[3]]) < 5 {
-                        resp[2..4].copy_from_slice(&5u16.to_le_bytes());
-                    }
-                }
+                Err(e) => transient = Some(e.to_string()),
             }
         }
 
+        if healthy {
+            if failures > 0 { eprintln!("agpop: mail polling recovered"); }
+            failures = 0;
+            observed_healthy = true;
+            last_failure = None;
+        }
+        if let Some(reason) = transient {
+            failures = failures.saturating_add(1);
+            let base_ms = (5000u64 << (failures-1).min(4)).min(60000);
+            let delay = Duration::from_millis(rand::thread_rng().gen_range(base_ms*9/10..=base_ms));
+            if failures == 1 || last_warning.elapsed() >= Duration::from_secs(600) {
+                eprintln!("agpop warn: {reason}; retrying mailbox check in {:.1}s",delay.as_secs_f64());
+                last_warning = Instant::now();
+            }
+            last_failure = Some(reason);
+            tokio::time::sleep(delay.min(remaining().unwrap_or(Duration::MAX))).await;
+            continue;
+        }
         if let Some(limit) = timeout_secs {
             if limit == 0 || start.elapsed().as_secs() >= limit {
                 privkey_bytes.zeroize();
+                if !is_pop && !observed_healthy {
+                    return Err(last_failure.unwrap_or_else(|| "wait deadline expired without a successful mailbox check".into()).into());
+                }
                 return Ok(WaitPopBatchResult {
                     inbox_dir: resolve_absolute_path(&resolved_inbox_dir),
                     saved: Vec::new(),

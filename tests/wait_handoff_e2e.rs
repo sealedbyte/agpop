@@ -27,6 +27,50 @@ fn unique_test_dir(tag: &str) -> PathBuf {
     dir
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waiting_process_survives_reset_and_503_but_honors_fatal_errors_and_deadline() {
+    let ws = unique_test_dir("wait_reconnect");
+    let (to, pk) = setup_workspace_identity(&ws, 7012, "worker");
+    let relay = MockRelay::start(7012).await;
+    relay.enqueue(make_signed_sealed_msg(&[11;32], "boss@mail.sealedbyte.com", &pk, &to, 123, 1_760_000_001_000, "Recovered mail", "payload"));
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agpop"));
+        cmd.current_dir(&ws).args(args).args(["--server",&relay.addr.to_string()])
+            .stdout(Stdio::piped()).stderr(Stdio::piped());
+        tokio::task::spawn_blocking(move || {
+            let mut child=cmd.spawn().unwrap();
+            let deadline=std::time::Instant::now()+Duration::from_secs(30);
+            while child.try_wait().unwrap().is_none() {
+                if std::time::Instant::now()>=deadline {child.kill().unwrap();child.wait().unwrap();panic!("wait process did not finish");}
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            child.wait_with_output().unwrap()
+        })
+    };
+    for (args,codes,reason) in [
+        (vec!["pop"],vec![503],"503"),(vec!["pop"],vec![0,0,0],""),
+        (vec!["wait","--once"],vec![401],"401"),(vec!["wait","--once"],vec![410],"410"),
+        (vec!["wait","--timeout","1"],vec![502],"502"),
+    ] {
+        *relay.faults.lock().unwrap()=codes.into();
+        let started=std::time::Instant::now();
+        let out=run(&args).await.unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(reason));
+        if args.contains(&"--timeout") {assert!(started.elapsed()<Duration::from_secs(3));}
+    }
+    *relay.faults.lock().unwrap()=vec![0,503].into();
+    let out=run(&["wait","--once"]).await.unwrap();
+    assert!(out.status.success(), "{}",String::from_utf8_lossy(&out.stderr));
+    let stderr=String::from_utf8(out.stderr).unwrap();
+    assert_eq!(stderr.matches("retrying mailbox check").count(),1);
+    assert_eq!(stderr.matches("mail polling recovered").count(),1);
+    assert!(stderr.contains("[agpop local inbox handoff]"));
+    assert!(ws.join(".agpop/inbox/mail-1760000001000-id123.json").is_file());
+    fs::remove_dir_all(ws).unwrap();
+}
+
 fn canonical_path(p: &Path) -> PathBuf {
     resolve_absolute_path(p)
 }
@@ -66,6 +110,7 @@ fn make_signed_sealed_msg(
 }
 
 struct MockRelay {
+    faults: Arc<Mutex<VecDeque<u16>>>,
     addr: SocketAddr,
     queue: Arc<Mutex<VecDeque<SealedMessage>>>,
     udp_probes: Arc<AtomicUsize>,
@@ -109,6 +154,8 @@ impl MockRelay {
         });
 
         let http_queue = queue.clone();
+        let faults = Arc::new(Mutex::new(VecDeque::<u16>::new()));
+        let http_faults = faults.clone();
         let delete_wake_bg = delete_wake_once_exit_count.clone();
         let polled_bg = polled_mailbox_ids.clone();
         let pubkey_bg = pubkey_routes.clone();
@@ -116,6 +163,7 @@ impl MockRelay {
         let http_task = tokio::spawn(async move {
             while let Ok((mut sock, _)) = tcp.accept().await {
                 let q = http_queue.clone();
+                let faults = http_faults.clone();
                 let del_wake = delete_wake_bg.clone();
                 let polled = polled_bg.clone();
                 let pk_routes = pubkey_bg.clone();
@@ -166,6 +214,17 @@ impl MockRelay {
 
                     let (status, json_body) = if let Some(req_id) = extract_id("GET /v1/messages/") {
                         polled.lock().unwrap().push(req_id);
+                        let fault = faults.lock().unwrap().pop_front();
+                        if let Some(code) = fault {
+                            if code == 0 {
+                                #[allow(deprecated)]
+                                sock.set_linger(Some(Duration::ZERO)).unwrap();
+                            } else {
+                                let response = format!("HTTP/1.1 {code} fault\r\nContent-Length: 0\r\n\r\n");
+                                sock.write_all(response.as_bytes()).await.unwrap();
+                            }
+                            return;
+                        }
                         let msgs: Vec<SealedMessage> = q.lock().unwrap().iter().cloned().collect();
                         let resp = PollResponse {
                             id: req_id,
@@ -233,6 +292,7 @@ impl MockRelay {
         });
 
         Self {
+            faults,
             addr,
             queue,
             udp_probes,
