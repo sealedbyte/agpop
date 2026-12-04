@@ -2386,3 +2386,69 @@ async fn test_user_level_consumer_lock_across_duplicate_workspaces_and_instant_t
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn test_inbox_list_broken_pipe_exits_quietly_without_stderr_panic() {
+    use std::io::Read;
+
+    let ws = unique_test_dir("inbox_broken_pipe");
+    let cfg = ws.join(".agpop/identity.json");
+    let inbox = ws.join(".agpop/inbox");
+    let (email, _) = setup_identity_at(&cfg, 7311, "pipe");
+    fs::create_dir_all(&inbox).unwrap();
+
+    // Populate >160KB of JSON list output so it exceeds OS pipe buffers on macOS/Linux/Windows
+    // and guarantees write hits BrokenPipe when downstream closes early.
+    let long_subject = "S".repeat(240);
+    let long_body = "B".repeat(240);
+    for idx in 0..500u64 {
+        let item = agentpop::types::CleartextMailPayload {
+            from: "sender@mail.sealedbyte.com".to_string(),
+            to: email.clone(),
+            subject: format!("{long_subject}-{idx}"),
+            text: format!("{long_body}-{idx}"),
+            received_at_ms: 1_760_000_300_000 + idx,
+            ..Default::default()
+        };
+        let _ = agentpop::client::write_new_private_mail_file(
+            &inbox,
+            1_760_000_300_000 + idx,
+            731100 + idx,
+            &serde_json::to_vec(&item).unwrap(),
+        )
+        .unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_agpop");
+    let mut cmd = Command::new(bin);
+    clear_agpop_env(&mut cmd);
+    let mut child = cmd
+        .args(["inbox", "list", "--config", cfg.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut prefix = [0u8; 32];
+    stdout.read_exact(&mut prefix).unwrap();
+    drop(stdout);
+
+    let status = child.wait().unwrap();
+    let mut err_buf = String::new();
+    stderr.read_to_string(&mut err_buf).unwrap();
+
+    assert!(prefix.starts_with(b"[{"), "unexpected prefix: {:?}", String::from_utf8_lossy(&prefix));
+    assert!(
+        status.success(),
+        "agpop inbox list should exit 0 quietly on stdout BrokenPipe (status={status}, stderr={err_buf})"
+    );
+    assert!(
+        err_buf.trim().is_empty(),
+        "expected empty stderr on BrokenPipe, got: {err_buf}"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+}

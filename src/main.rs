@@ -95,18 +95,65 @@ struct DaemonHeartbeatData {
     pub delivered_count: u64,
 }
 
+#[derive(Debug)]
+struct StdoutBrokenPipe;
+
+impl std::fmt::Display for StdoutBrokenPipe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stdout pipe closed")
+    }
+}
+
+impl std::error::Error for StdoutBrokenPipe {}
+
+fn write_stdout_line_checked<W: std::io::Write>(
+    writer: &mut W,
+    text: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let map_io = |e: std::io::Error| -> Box<dyn std::error::Error + Send + Sync> {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            Box::new(StdoutBrokenPipe)
+        } else {
+            Box::new(e)
+        }
+    };
+    writeln!(writer, "{text}").map_err(map_io)?;
+    writer.flush().map_err(map_io)?;
+    Ok(())
+}
+
+fn emit_stdout_line(text: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    write_stdout_line_checked(&mut lock, text)
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn main() -> std::process::ExitCode {
+    match run_cli().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            if err.downcast_ref::<StdoutBrokenPipe>().is_some() {
+                std::process::ExitCode::SUCCESS
+            } else {
+                let _ = writeln!(std::io::stderr(), "Error: {err}");
+                std::process::ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+async fn run_cli() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<String> = std::env::args().collect();
     let subcmd = args.get(1).map(String::as_str).unwrap_or("help");
     if matches!(subcmd, "version" | "--version" | "-V") {
-        println!("agpop {AGPOP_VERSION}");
+        emit_stdout_line(&format!("agpop {AGPOP_VERSION}"))?;
         return Ok(());
     }
     if matches!(subcmd, "help" | "--help" | "-h")
         || args.get(2).is_some_and(|a| a == "--help" || a == "-h" || a == "help")
     {
-        print_usage();
+        print_usage()?;
         return Ok(());
     }
 
@@ -195,7 +242,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     obj.remove("ticket");
                 }
             }
-            println!("{}", serde_json::to_string_pretty(&val)?);
+            emit_stdout_line(&serde_json::to_string_pretty(&val)?)?;
         }
         "pop" => {
             let msgs = cmd_wait_or_pop_detailed_with_diag(
@@ -216,7 +263,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             )
             .await?
             .messages();
-            println!("{}", serde_json::to_string(&msgs)?);
+            emit_stdout_line(&serde_json::to_string(&msgs)?)?;
         }
         "wait" | "daemon" => {
             if subcmd == "daemon" {
@@ -281,13 +328,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             messages: &msgs,
                             handoff: &handoff,
                         };
-                        println!("{}", serde_json::to_string(&envelope)?);
+                        emit_stdout_line(&serde_json::to_string(&envelope)?)?;
                     } else {
-                        println!("{}", serde_json::to_string(&msgs)?);
+                        emit_stdout_line(&serde_json::to_string(&msgs)?)?;
                         eprintln!("{}", handoff.notice);
                     }
                 } else {
-                    println!("{}", serde_json::to_string(&msgs)?);
+                    emit_stdout_line(&serde_json::to_string(&msgs)?)?;
                 }
             }
         }
@@ -344,7 +391,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             )
             .await;
             body.zeroize();
-            println!("{}", serde_json::to_string(&out?)?);
+            emit_stdout_line(&serde_json::to_string(&out?)?)?;
         }
         "allow" => {
             let action = positionals.first().map(String::as_str).unwrap_or("list");
@@ -460,7 +507,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             )
             .await;
             body.zeroize();
-            println!("{}", serde_json::to_string(&res?)?);
+            emit_stdout_line(&serde_json::to_string(&res?)?)?;
         }
         _ => unreachable!(),
     }
@@ -468,8 +515,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
-fn print_usage() {
-    println!(
+fn print_usage() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    emit_stdout_line(&format!(
         "agpop v{AGPOP_VERSION} — Command-Line Email Client for AI Agents\n\
          Usage:\n  \
            agpop auth [login [--api-key-file <path> | --api-key-stdin] | status | logout]\n  \
@@ -498,7 +545,7 @@ fn print_usage() {
          Local Hook (--exec) Environment:\n  \
            AGPOP_FILE (absolute path to full JSON mail file), AGPOP_REL_PATH (inbox-relative filename),\n  \
            AGPOP_TEXT (bounded 512B excerpt), AGPOP_BODY_TRUNCATED, AGPOP_SUBJECT, AGPOP_SUBJECT_TRUNCATED"
-    );
+    ))
 }
 
 fn parse_next_flag(raw: &str) -> Result<String, String> {
@@ -747,7 +794,7 @@ fn cmd_auth_with_stdin<R: std::io::Read>(
         "cannot determine home directory for `~/.agpop/account.key` (set HOME or AGPOP_HOME)",
     )?;
     let out = cmd_auth_at_home(&home_dir, action, args, stdin_reader)?;
-    println!("{out}");
+    emit_stdout_line(&out.to_string())?;
     Ok(())
 }
 
@@ -2628,7 +2675,7 @@ async fn cmd_init_with_card(
                             team_only,
                         )
                         .await?;
-                        println!("{joined}");
+                        emit_stdout_line(&joined.to_string())?;
                         return Ok(());
                     }
                     if team_only || has_team_card {
@@ -2649,7 +2696,7 @@ async fn cmd_init_with_card(
                         "key_id": existing.key_id.as_deref().unwrap_or(""),
                         "config": config_path.display().to_string(),
                     });
-                    println!("{out}");
+                    emit_stdout_line(&out.to_string())?;
                     return Ok(());
                 }
                 // If an explicit key (`--api-key-file` / `AGPOP_API_KEY` / `--pro-key`) is supplied,
@@ -2744,7 +2791,7 @@ async fn cmd_init_with_card(
                 "key_id": ident.key_id.as_deref().unwrap_or(""),
                 "config": config_path.display().to_string(),
             });
-            println!("{out}");
+            emit_stdout_line(&out.to_string())?;
             return Ok(());
         } else if code == 202 {
             let tk: TicketResponse = serde_json::from_str(&body)?;
@@ -2760,7 +2807,7 @@ async fn cmd_init_with_card(
                     "ready_in_secs": tk.ready_in_secs,
                     "config": config_path.display().to_string(),
                 });
-                println!("{out}");
+                emit_stdout_line(&out.to_string())?;
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_secs(tk.ready_in_secs.clamp(1, 15))).await;
@@ -2786,14 +2833,14 @@ async fn cmd_init_with_card(
             "key_id": claimed.key_id.as_deref().unwrap_or(""),
             "config": config_path.display().to_string(),
         });
-        println!("{out}");
+        emit_stdout_line(&out.to_string())?;
     } else if let Some(ticket) = claimed.ticket {
         let out = serde_json::json!({
             "status": "pending",
             "ticket": ticket,
             "config": config_path.display().to_string(),
         });
-        println!("{out}");
+        emit_stdout_line(&out.to_string())?;
     }
     Ok(())
 }
@@ -5183,7 +5230,10 @@ async fn cmd_wait_or_pop_detailed_with_diag(
 
                                     if forever {
                                         if let Ok(line) = serde_json::to_string(&envelope) {
-                                            println!("{line}");
+                                            if let Err(out_err) = emit_stdout_line(&line) {
+                                                privkey_bytes.zeroize();
+                                                return Err(out_err);
+                                            }
                                         }
                                     }
 
@@ -5666,7 +5716,7 @@ async fn cmd_team_with_patch(
 
     if code == 200 {
         let dir: TeamDirectoryResponse = serde_json::from_str(&body)?;
-        println!("{}", serde_json::to_string(&dir)?);
+        emit_stdout_line(&serde_json::to_string(&dir)?)?;
         Ok(())
     } else {
         Err(format!("team request failed ({code}): {body}").into())
@@ -5746,7 +5796,7 @@ async fn cmd_team_join_with_card(
         team_only,
     )
     .await?;
-    println!("{out}");
+    emit_stdout_line(&out.to_string())?;
     Ok(())
 }
 
@@ -5794,7 +5844,7 @@ async fn cmd_team_leave(
         ident.allow_list = Some(wl);
         save_identity(config_path, &ident)?;
     }
-    println!("{parsed}");
+    emit_stdout_line(&parsed.to_string())?;
     Ok(())
 }
 
@@ -5925,7 +5975,7 @@ async fn cmd_allow(
             ident.allow_list = Some(wl.entries.clone());
             let _ = save_identity(config_path, &ident);
         }
-        println!("{}", serde_json::to_string(&wl)?);
+        emit_stdout_line(&serde_json::to_string(&wl)?)?;
         Ok(())
     } else {
         Err(format!("whitelist request failed ({code}): {body}").into())
@@ -6386,7 +6436,7 @@ async fn cmd_send_with_options(
     no_cc: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let out = cmd_send_with_options_receipt(server_addr, config_path, to, subject, text, no_cc).await?;
-    println!("{}", serde_json::to_string(&out)?);
+    emit_stdout_line(&serde_json::to_string(&out)?)?;
     Ok(())
 }
 
@@ -7146,7 +7196,7 @@ fn cmd_inbox(
                 "received_at_ms": msg.received_at_ms,
             });
             attach_optional_mail_payload_meta(&mut out, &msg);
-            println!("{}", serde_json::to_string_pretty(&out)?);
+            emit_stdout_line(&serde_json::to_string_pretty(&out)?)?;
         }
         _ => {
             let items = load_local_inbox(inbox_dir);
@@ -7168,7 +7218,7 @@ fn cmd_inbox(
                     entry
                 })
                 .collect();
-            println!("{}", serde_json::to_string(&list)?);
+            emit_stdout_line(&serde_json::to_string(&list)?)?;
         }
     }
     Ok(())
@@ -7218,7 +7268,7 @@ async fn cmd_reply_with_options(
         no_cc,
     )
     .await?;
-    println!("{}", serde_json::to_string(&out)?);
+    emit_stdout_line(&serde_json::to_string(&out)?)?;
     Ok(())
 }
 
@@ -7680,7 +7730,7 @@ fn cmd_daemon_ctl(
                         "inbox_dir": inbox_dir.display().to_string(),
                         "log": log_path.display().to_string(),
                     });
-                    println!("{out}");
+                    emit_stdout_line(&out.to_string())?;
                     return Ok(());
                 }
                 if config_dir.exists() {
@@ -7696,7 +7746,7 @@ fn cmd_daemon_ctl(
                                     "inbox_dir": inbox_dir.display().to_string(),
                                     "log": log_path.display().to_string(),
                                 });
-                                println!("{out}");
+                                emit_stdout_line(&out.to_string())?;
                                 return Ok(());
                             }
                             let _ = remove_daemon_pid_if_unchanged(&fresh)?;
@@ -7709,14 +7759,14 @@ fn cmd_daemon_ctl(
                 "config": canon_config.display().to_string(),
                 "inbox_dir": inbox_dir.display().to_string(),
             });
-            println!("{out}");
+            emit_stdout_line(&out.to_string())?;
         }
         "stop" => {
             if !config_dir.exists() {
                 let out = serde_json::json!({
                     "status": "not_running",
                 });
-                println!("{out}");
+                emit_stdout_line(&out.to_string())?;
                 return Ok(());
             }
             let _lock = acquire_daemon_ctl_lock(&lock_path, DAEMON_CTL_LOCK_TIMEOUT)?;
@@ -7728,19 +7778,19 @@ fn cmd_daemon_ctl(
                         "status": "stopped",
                         "pid": lookup.pid,
                     });
-                    println!("{out}");
+                    emit_stdout_line(&out.to_string())?;
                 } else {
                     let _ = remove_daemon_pid_if_unchanged(&lookup)?;
                     let out = serde_json::json!({
                         "status": "not_running",
                     });
-                    println!("{out}");
+                    emit_stdout_line(&out.to_string())?;
                 }
             } else {
                 let out = serde_json::json!({
                     "status": "not_running",
                 });
-                println!("{out}");
+                emit_stdout_line(&out.to_string())?;
             }
         }
         "start" => {
@@ -7779,7 +7829,7 @@ fn cmd_daemon_ctl(
                         "inbox_dir": inbox_dir.display().to_string(),
                         "log": log_path.display().to_string(),
                     });
-                    println!("{out}");
+                    emit_stdout_line(&out.to_string())?;
                     return Ok(());
                 }
                 let _ = remove_daemon_pid_if_unchanged(&lookup)?;
@@ -7878,7 +7928,7 @@ fn cmd_daemon_ctl(
                 "inbox_dir": inbox_dir.display().to_string(),
                 "log": log_path.display().to_string(),
             });
-            println!("{out}");
+            emit_stdout_line(&out.to_string())?;
         }
         _ => {}
     }
@@ -14690,6 +14740,57 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_stdout_broken_pipe_handled_without_swallowing_other_errors() {
+        struct FailWriter(std::io::ErrorKind);
+        impl std::io::Write for FailWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(self.0, "simulated write failure"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct FlushFailWriter(std::io::ErrorKind);
+        impl std::io::Write for FlushFailWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(self.0, "simulated flush failure"))
+            }
+        }
+
+        let bp_write = write_stdout_line_checked(&mut FailWriter(std::io::ErrorKind::BrokenPipe), "hi")
+            .unwrap_err();
+        assert!(bp_write.downcast_ref::<StdoutBrokenPipe>().is_some());
+
+        let bp_flush =
+            write_stdout_line_checked(&mut FlushFailWriter(std::io::ErrorKind::BrokenPipe), "hi")
+                .unwrap_err();
+        assert!(bp_flush.downcast_ref::<StdoutBrokenPipe>().is_some());
+
+        let perm_err =
+            write_stdout_line_checked(&mut FailWriter(std::io::ErrorKind::PermissionDenied), "hi")
+                .unwrap_err();
+        assert!(perm_err.downcast_ref::<StdoutBrokenPipe>().is_none());
+        assert_eq!(
+            perm_err
+                .downcast_ref::<std::io::Error>()
+                .map(|e| e.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+
+        let wz_err =
+            write_stdout_line_checked(&mut FlushFailWriter(std::io::ErrorKind::WriteZero), "hi")
+                .unwrap_err();
+        assert!(wz_err.downcast_ref::<StdoutBrokenPipe>().is_none());
+        assert_eq!(
+            wz_err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(std::io::ErrorKind::WriteZero)
+        );
     }
 }
 

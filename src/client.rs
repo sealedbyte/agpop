@@ -25,7 +25,7 @@ use tokio::time::timeout;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
-pub const AGPOP_VERSION: &str = "0.10.5-beta";
+pub const AGPOP_VERSION: &str = "0.10.6-beta";
 pub const INBOX_OWNER_FILE: &str = ".inbox-owner";
 const INBOX_OWNER_TMP_PREFIX: &str = ".inbox-owner.tmp.";
 pub const CURL_BIN: &str = if cfg!(windows) { "curl.exe" } else { "curl" };
