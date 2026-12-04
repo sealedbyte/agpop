@@ -14646,8 +14646,12 @@ mod tests {
         )
         .unwrap();
         let lp = consumer_lock_path(&lock_dir, &k1, 701);
-        let bytes_before = fs::read(&lp).unwrap();
-        assert!(!bytes_before.is_empty());
+        #[cfg(unix)]
+        let bytes_before = {
+            let bytes = fs::read(&lp).unwrap();
+            assert!(!bytes.is_empty());
+            bytes
+        };
 
         let conflict_err = match acquire_consumer_lock_in_dir(
             &lock_dir,
@@ -14664,6 +14668,7 @@ mod tests {
         let conflict_msg = conflict_err.to_string();
         assert!(conflict_msg.contains("another receiver is already active"));
         assert!(conflict_msg.contains("701"));
+        #[cfg(unix)]
         assert_eq!(
             fs::read(&lp).unwrap(),
             bytes_before,
@@ -14693,6 +14698,14 @@ mod tests {
             .spawn()
             .unwrap();
         drop(guard_a);
+
+        // On all platforms (including Windows mandatory LockFileEx), once released,
+        // the lock file still holds intact guard_a metadata (never truncated on conflict).
+        let post_drop_raw = fs::read_to_string(&lp).unwrap();
+        let post_drop_holder: ConsumerLockHolder = serde_json::from_str(&post_drop_raw).unwrap();
+        assert_eq!(post_drop_holder.pid, std::process::id());
+        assert_eq!(post_drop_holder.mailbox_id, 701);
+        assert_eq!(post_drop_holder.mode, "wait --once");
 
         // Immediate re-acquire succeeds without deleting the lock file
         let guard_b = acquire_consumer_lock_in_dir(

@@ -2491,7 +2491,7 @@ async fn test_equivalent_endpoints_share_consumer_lock_and_relative_agpop_home_r
 
     let locks_dir = user_home.join("locks");
     let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    let mut holder_pid_seen = false;
+    let mut lock_held = false;
     while tokio::time::Instant::now() < lock_deadline {
         if let Ok(entries) = fs::read_dir(&locks_dir) {
             for ent in entries.flatten() {
@@ -2500,16 +2500,16 @@ async fn test_equivalent_endpoints_share_consumer_lock_and_relative_agpop_home_r
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with("consumer-") && n.ends_with(".lock"))
                 {
-                    if let Ok(raw) = fs::read_to_string(&p) {
-                        if raw.contains(&format!("\"pid\":{}", child_a.id())) {
-                            holder_pid_seen = true;
+                    if let Ok(f) = fs::OpenOptions::new().read(true).write(true).open(&p) {
+                        if matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)) {
+                            lock_held = true;
                             break;
                         }
                     }
                 }
             }
         }
-        if holder_pid_seen {
+        if lock_held {
             break;
         }
         if let Some(st) = child_a.try_wait().unwrap() {
@@ -2523,7 +2523,7 @@ async fn test_equivalent_endpoints_share_consumer_lock_and_relative_agpop_home_r
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(
-        holder_pid_seen,
+        lock_held,
         "child_a did not acquire consumer lock in time"
     );
 
