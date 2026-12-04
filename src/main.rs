@@ -14635,8 +14635,9 @@ mod tests {
 
         // 2. Acquiring lock writes holder JSON; second acquisition fails with Conflict
         //    WITHOUT truncating or deleting the lock file; drop releases immediately.
+        use std::io::{Read, Seek, SeekFrom};
         let email = "shared-bot@mail.sealedbyte.com";
-        let guard_a = acquire_consumer_lock_in_dir(
+        let mut guard_a = acquire_consumer_lock_in_dir(
             &lock_dir,
             &k1,
             701,
@@ -14646,12 +14647,10 @@ mod tests {
         )
         .unwrap();
         let lp = consumer_lock_path(&lock_dir, &k1, 701);
-        #[cfg(unix)]
-        let bytes_before = {
-            let bytes = fs::read(&lp).unwrap();
-            assert!(!bytes.is_empty());
-            bytes
-        };
+        let mut bytes_before = Vec::new();
+        guard_a._file.seek(SeekFrom::Start(0)).unwrap();
+        guard_a._file.read_to_end(&mut bytes_before).unwrap();
+        assert!(!bytes_before.is_empty());
 
         let conflict_err = match acquire_consumer_lock_in_dir(
             &lock_dir,
@@ -14700,9 +14699,14 @@ mod tests {
         drop(guard_a);
 
         // On all platforms (including Windows mandatory LockFileEx), once released,
-        // the lock file still holds intact guard_a metadata (never truncated on conflict).
-        let post_drop_raw = fs::read_to_string(&lp).unwrap();
-        let post_drop_holder: ConsumerLockHolder = serde_json::from_str(&post_drop_raw).unwrap();
+        // the lock file still holds byte-for-byte identical guard_a metadata (never truncated or rewritten on conflict).
+        let bytes_after = fs::read(&lp).unwrap();
+        assert_eq!(
+            bytes_after, bytes_before,
+            "failed try_lock must never truncate or overwrite existing lock metadata"
+        );
+        let post_drop_holder: ConsumerLockHolder =
+            serde_json::from_slice(&bytes_after).unwrap();
         assert_eq!(post_drop_holder.pid, std::process::id());
         assert_eq!(post_drop_holder.mailbox_id, 701);
         assert_eq!(post_drop_holder.mode, "wait --once");
