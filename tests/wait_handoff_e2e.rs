@@ -1,7 +1,10 @@
 use agentpop::client::{
-    PollResponse, generate_fresh_identity, resolve_absolute_path, save_identity,
+    INBOX_OWNER_FILE, InboxOwnerRecord, PollResponse, generate_fresh_identity,
+    resolve_absolute_path, save_identity,
 };
-use agentpop::crypto::{generate_logical_message_id, seal_and_zeroize, sign_cleartext_mail, unseal_message};
+use agentpop::crypto::{
+    generate_logical_message_id, seal_and_zeroize, sha256_hex, sign_cleartext_mail, unseal_message,
+};
 use agentpop::types::{CleartextMailPayload, SealedMessage};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
@@ -925,6 +928,1066 @@ async fn test_exec_hook_explicit_config_reply_accept_with_default_mailbox_a_pres
     assert_eq!(cc_copy.receipt.as_deref(), Some("accepted"));
     assert_eq!(cc_copy.cc_to.as_deref(), Some(email_a.as_str()));
     assert_eq!(cc_copy.text, "B accepted via hook");
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+fn clear_agpop_env(cmd: &mut Command) {
+    for k in [
+        "AGPOP_CONFIG",
+        "AGPOP_IDENTITY",
+        "AGPOP_INBOX_DIR",
+        "AGPOP_SERVER",
+        "AGPOP_WEBHOOK_URL",
+        "AGPOP_WEBHOOK_TOKEN",
+        "AGPOP_ON_MAIL",
+        "AGPOP_INSECURE_HTTP",
+        "AGPOP_WAIT_MAX_IDLE_SECS",
+    ] {
+        cmd.env_remove(k);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_redline_one_shared_root_legacy_identity_cannot_poll_worker_standard_inbox() {
+    let ws = unique_test_dir("redline_one");
+    let shared_root = ws.join("shared_root");
+    let worker_ws = ws.join("worker");
+    fs::create_dir_all(shared_root.join(".agpop")).unwrap();
+    fs::create_dir_all(worker_ws.join(".agpop")).unwrap();
+
+    // Legacy rootbot identity (missing key_id & ed25519_pubkey_hex) in CWD
+    let rootbot_cfg = shared_root.join(".agpop/identity.json");
+    let mut rootbot = generate_fresh_identity("rootbot");
+    rootbot.id = Some(7201);
+    rootbot.email = Some("rootbot-c3d4@mail.sealedbyte.com".to_string());
+    rootbot.token = Some("tok_rootbot".to_string());
+    rootbot.key_id = None;
+    rootbot.ed25519_pubkey_hex = None;
+    save_identity(&rootbot_cfg, &rootbot).unwrap();
+    let rootbot_bytes_before = fs::read(&rootbot_cfg).unwrap();
+
+    // Target worker identity + standard inbox path
+    let worker_cfg = worker_ws.join(".agpop/identity.json");
+    let mut worker = generate_fresh_identity("worker");
+    worker.id = Some(7202);
+    worker.email = Some("worker-a1b2@mail.sealedbyte.com".to_string());
+    worker.token = Some("tok_worker".to_string());
+    save_identity(&worker_cfg, &worker).unwrap();
+    let worker_inbox = worker_ws.join(".agpop/inbox");
+
+    let relay = MockRelay::start(7201).await;
+    let bin = env!("CARGO_BIN_EXE_agpop");
+    let srv_str = relay.addr.to_string();
+
+    for mode in ["missing", "empty", "non_empty"] {
+        if mode == "empty" {
+            fs::create_dir_all(&worker_inbox).unwrap();
+        } else if mode == "non_empty" {
+            fs::create_dir_all(&worker_inbox).unwrap();
+            fs::write(worker_inbox.join("mail-1-id1.json"), b"{}").unwrap();
+        }
+
+        let sr = shared_root.clone();
+        let w_in = worker_inbox.clone();
+        let s = srv_str.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.current_dir(&sr)
+                .args([
+                    "wait",
+                    "--once",
+                    "--inbox-dir",
+                    w_in.to_str().unwrap(),
+                    "--server",
+                    &s,
+                ])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+
+        assert!(!out.status.success(), "mode={mode} must fail before polling");
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("worker-a1b2@mail.sealedbyte.com"), "stderr={stderr}");
+        assert_eq!(fs::read(&rootbot_cfg).unwrap(), rootbot_bytes_before);
+        if mode == "missing" {
+            assert!(!worker_inbox.exists());
+        } else {
+            assert!(!worker_inbox.join(INBOX_OWNER_FILE).exists());
+        }
+        assert_eq!(relay.udp_probes.load(Ordering::SeqCst), 0);
+        assert!(relay.polled_mailbox_ids.lock().unwrap().is_empty());
+    }
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_redline_two_host_bound_identity_works_and_blocks_wrong_config_or_identity() {
+    let ws = unique_test_dir("redline_two");
+    let shared_root = ws.join("shared_root");
+    let unrelated = ws.join("unrelated_cwd");
+    fs::create_dir_all(&unrelated).unwrap();
+    let rootbot_cfg = shared_root.join(".agpop/identity.json");
+    let _ = setup_identity_at(&rootbot_cfg, 7211, "rootbot");
+
+    let worker_cfg = ws.join("worker/.agpop/identity.json");
+    let mut worker = generate_fresh_identity("worker");
+    let worker_email = "worker-a1b2@mail.sealedbyte.com".to_string();
+    let worker_pk_vec = hex::decode(&worker.pubkey_hex).unwrap();
+    let worker_pk: [u8; 32] = worker_pk_vec.as_slice().try_into().unwrap();
+    worker.id = Some(7212);
+    worker.email = Some(worker_email.clone());
+    worker.token = Some("tok_worker_7212".to_string());
+    save_identity(&worker_cfg, &worker).unwrap();
+
+    let peer_ident = generate_fresh_identity("peer");
+    let relay = MockRelay::start(7212).await;
+    relay.pubkey_routes.lock().unwrap().insert(
+        7212,
+        serde_json::json!({
+            "pubkey": peer_ident.pubkey_hex,
+            "sender_email": worker_email,
+            "to": "peer-e2e@mail.sealedbyte.com",
+            "max_msg_bytes": 65536,
+        }),
+    );
+    relay.enqueue(make_signed_sealed_msg(
+        &[55u8; 32],
+        "coord@mail.sealedbyte.com",
+        &worker_pk,
+        &worker_email,
+        721201,
+        1_760_000_070_000,
+        "Bound Worker Mail",
+        "Delivered to Worker",
+    ));
+
+    let bin = env!("CARGO_BIN_EXE_agpop");
+    let srv_str = relay.addr.to_string();
+
+    // 1. From unrelated CWD with AGPOP_CONFIG + AGPOP_IDENTITY, wait & send succeed
+    let u = unrelated.clone();
+    let wcfg = worker_cfg.clone();
+    let we = worker_email.clone();
+    let s = srv_str.clone();
+    let wait_out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&u)
+            .env("AGPOP_CONFIG", &wcfg)
+            .env("AGPOP_IDENTITY", &we)
+            .args(["wait", "--once", "--server", &s])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        wait_out.status.success(),
+        "bound wait failed: {}",
+        String::from_utf8_lossy(&wait_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&wait_out.stderr).contains(&format!("[agpop] identity={worker_email}")));
+    assert!(ws.join("worker/.agpop/inbox/mail-1760000070000-id721201.json").is_file());
+
+    let u = unrelated.clone();
+    let wcfg = worker_cfg.clone();
+    let we = worker_email.clone();
+    let s = srv_str.clone();
+    let send_out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&u)
+            .env("AGPOP_CONFIG", &wcfg)
+            .env("AGPOP_IDENTITY", &we)
+            .args([
+                "send",
+                "--to",
+                "peer-e2e@mail.sealedbyte.com",
+                "--subject",
+                "From Worker",
+                "--body",
+                "Verified Worker send",
+                "--server",
+                &s,
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        send_out.status.success(),
+        "bound send failed: {}",
+        String::from_utf8_lossy(&send_out.stderr)
+    );
+    assert!(relay.recorded_sends.lock().unwrap().iter().all(|(id, _)| *id == 7212));
+
+    let probes_before = relay.udp_probes.load(Ordering::SeqCst);
+    let polls_before = relay.polled_mailbox_ids.lock().unwrap().len();
+    let sends_before = relay.recorded_sends.lock().unwrap().len();
+
+    // 2. Explicit wrong --config or wrong --identity or short AGPOP_IDENTITY must fail with 0 relay traffic
+    for (extra_args, env_identity) in [
+        (vec!["--config", rootbot_cfg.to_str().unwrap()], worker_email.as_str()),
+        (vec!["--identity", "rootbot-e2e"], worker_email.as_str()),
+        (vec![], "worker-a1b2"),
+    ] {
+        let u = unrelated.clone();
+        let wcfg = worker_cfg.clone();
+        let s = srv_str.clone();
+        let env_id = env_identity.to_string();
+        let ea: Vec<String> = extra_args.into_iter().map(String::from).collect();
+        let ea_log = ea.clone();
+        let fail_out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.current_dir(&u)
+                .env("AGPOP_CONFIG", &wcfg)
+                .env("AGPOP_IDENTITY", &env_id)
+                .args(["wait", "--once", "--server", &s])
+                .args(&ea)
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(!fail_out.status.success(), "expected failure for {:?} env={env_identity}", ea_log);
+    }
+    assert_eq!(relay.udp_probes.load(Ordering::SeqCst), probes_before);
+    assert_eq!(relay.polled_mailbox_ids.lock().unwrap().len(), polls_before);
+    assert_eq!(relay.recorded_sends.lock().unwrap().len(), sends_before);
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_concurrent_custom_inbox_binding_atomic_and_nonempty_unowned_rejected() {
+    let ws = unique_test_dir("concurrent_bind");
+    let cfg_a = ws.join("a/.agpop/identity.json");
+    let cfg_b = ws.join("b/.agpop/identity.json");
+    let (email_a, _) = setup_identity_at(&cfg_a, 7221, "alpha");
+    let (email_b, _) = setup_identity_at(&cfg_b, 7222, "beta");
+
+    let relay = MockRelay::start(7221).await;
+    let bin = env!("CARGO_BIN_EXE_agpop");
+    let srv_str = relay.addr.to_string();
+
+    // 1. A and B race to bind the same empty custom inbox dir -> only one owner, loser never hits relay
+    let shared_custom = ws.join("shared_custom_inbox");
+    fs::create_dir_all(&shared_custom).unwrap();
+    let spawn_race = |cfg: PathBuf, id_str: String, inb: PathBuf, srv: String| {
+        tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.current_dir(cfg.parent().unwrap().parent().unwrap())
+                .args([
+                    "wait",
+                    "--timeout",
+                    "1",
+                    "--config",
+                    cfg.to_str().unwrap(),
+                    "--identity",
+                    &id_str,
+                    "--inbox-dir",
+                    inb.to_str().unwrap(),
+                    "--server",
+                    &srv,
+                ])
+                .output()
+                .unwrap()
+        })
+    };
+    let (out_a, out_b) = tokio::join!(
+        spawn_race(cfg_a.clone(), email_a.clone(), shared_custom.clone(), srv_str.clone()),
+        spawn_race(cfg_b.clone(), email_b.clone(), shared_custom.clone(), srv_str.clone()),
+    );
+    let out_a = out_a.unwrap();
+    let out_b = out_b.unwrap();
+    assert_ne!(
+        out_a.status.success(),
+        out_b.status.success(),
+        "exactly one racer must succeed: a={} b={}",
+        out_a.status.success(),
+        out_b.status.success()
+    );
+    let raw_owner = fs::read_to_string(shared_custom.join(INBOX_OWNER_FILE)).unwrap();
+    let owner: InboxOwnerRecord = serde_json::from_str(&raw_owner).unwrap();
+    assert!(owner.mailbox_id == 7221 || owner.mailbox_id == 7222);
+    let loser_id = if owner.mailbox_id == 7221 { 7222 } else { 7221 };
+    assert!(!relay.polled_mailbox_ids.lock().unwrap().contains(&loser_id));
+
+    // 2. Two concurrent processes for the SAME identity A both succeed cleanly
+    let same_custom = ws.join("same_identity_custom");
+    let (same1, same2) = tokio::join!(
+        spawn_race(cfg_a.clone(), email_a.clone(), same_custom.clone(), srv_str.clone()),
+        spawn_race(cfg_a.clone(), email_a.clone(), same_custom.clone(), srv_str.clone()),
+    );
+    let same1 = same1.unwrap();
+    let same2 = same2.unwrap();
+    assert!(same1.status.success(), "same1 err: {}", String::from_utf8_lossy(&same1.stderr));
+    assert!(same2.status.success(), "same2 err: {}", String::from_utf8_lossy(&same2.stderr));
+
+    // 3. Non-empty unowned directory is rejected without writing .inbox-owner
+    let unowned = ws.join("unowned_nonempty");
+    fs::create_dir_all(&unowned).unwrap();
+    fs::write(unowned.join("existing.txt"), b"keep me").unwrap();
+    let unowned_out = spawn_race(cfg_a, email_a, unowned.clone(), srv_str).await.unwrap();
+    assert!(!unowned_out.status.success());
+    assert!(String::from_utf8_lossy(&unowned_out.stderr).contains("non-empty"));
+    assert!(!unowned.join(INBOX_OWNER_FILE).exists());
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_real_rearm_from_relaunch_argv_with_spaces_wrong_cwd_and_token_redaction() {
+    let ws = unique_test_dir("relaunch_argv_spaces");
+    let wrong_cwd = ws.join("wrong cwd");
+    fs::create_dir_all(&wrong_cwd).unwrap();
+    let decoy_cfg = wrong_cwd.join(".agpop/identity.json");
+    let _decoy = setup_identity_at(&decoy_cfg, 7231, "rootbot");
+    let decoy_inbox = wrong_cwd.join(".agpop/inbox");
+
+    let cfg_with_spaces = ws.join("worker config dir/.agpop/identity.json");
+    let (target_email, target_pk) = setup_identity_at(&cfg_with_spaces, 7232, "worker");
+    let inbox_with_spaces = ws.join("custom inbox dir/worker box");
+
+    let decoy_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let decoy_srv_addr = decoy_tcp.local_addr().unwrap();
+    let decoy_srv_hits = Arc::new(AtomicUsize::new(0));
+    let decoy_hits_bg = decoy_srv_hits.clone();
+    let decoy_srv_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = decoy_tcp.accept().await {
+            decoy_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = sock
+                .write_all(b"HTTP/1.1 500 Decoy\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+
+    let relay = MockRelay::start(7232).await;
+    relay.enqueue(make_signed_sealed_msg(
+        &[66u8; 32],
+        "coord@mail.sealedbyte.com",
+        &target_pk,
+        &target_email,
+        723201,
+        1_760_000_080_000,
+        "Round 1 Spaced",
+        "First message",
+    ));
+
+    let bin = env!("CARGO_BIN_EXE_agpop");
+    let srv_str = relay.addr.to_string();
+
+    // Round 1 from wrong CWD with spaced --config and --inbox-dir
+    let wc1 = wrong_cwd.clone();
+    let cfg1 = cfg_with_spaces.clone();
+    let inb1 = inbox_with_spaces.clone();
+    let s1 = srv_str.clone();
+    let r1 = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&wc1)
+            .args([
+                "wait",
+                "--timeout",
+                "30",
+                "--handoff-json",
+                "--config",
+                cfg1.to_str().unwrap(),
+                "--inbox-dir",
+                inb1.to_str().unwrap(),
+                "--server",
+                &s1,
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(r1.status.success(), "r1 stderr: {}", String::from_utf8_lossy(&r1.stderr));
+    assert!(String::from_utf8_lossy(&r1.stderr).trim().is_empty());
+
+    let env1: serde_json::Value =
+        serde_json::from_str(String::from_utf8(r1.stdout).unwrap().trim()).unwrap();
+    assert_eq!(env1["handoff"]["email"], target_email);
+    assert_eq!(env1["handoff"]["config_source"], "flag");
+    assert_eq!(env1["handoff"]["rearm"]["requires_host_invocation"], false);
+    let relaunch_argv: Vec<String> = env1["handoff"]["rearm"]["relaunch_argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(relaunch_argv.contains(&"--once".to_string()));
+    assert!(relaunch_argv.contains(&"--server".to_string()));
+    assert!(relaunch_argv.contains(&target_email));
+
+    // Enqueue Round 2 mail and relaunch via relaunch_argv WHILE conflicting AGPOP_* env vars remain set!
+    relay.enqueue(make_signed_sealed_msg(
+        &[66u8; 32],
+        "coord@mail.sealedbyte.com",
+        &target_pk,
+        &target_email,
+        723202,
+        1_760_000_090_000,
+        "Round 2 Spaced",
+        "Second message",
+    ));
+    let wc2 = wrong_cwd.clone();
+    let argv2 = relaunch_argv.clone();
+    let d_srv = decoy_srv_addr.to_string();
+    let d_cfg = decoy_cfg.clone();
+    let d_inb = decoy_inbox.clone();
+    let r2 = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&wc2)
+            .env("AGPOP_SERVER", &d_srv)
+            .env("AGPOP_CONFIG", &d_cfg)
+            .env("AGPOP_INBOX_DIR", &d_inb)
+            .args(&argv2)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    decoy_srv_task.abort();
+    assert!(r2.status.success(), "r2 stderr: {}", String::from_utf8_lossy(&r2.stderr));
+    assert!(String::from_utf8_lossy(&r2.stderr).trim().is_empty());
+    assert_eq!(decoy_srv_hits.load(Ordering::SeqCst), 0);
+    let env2: serde_json::Value =
+        serde_json::from_str(String::from_utf8(r2.stdout).unwrap().trim()).unwrap();
+    assert_eq!(env2["messages"][0]["subject"], "Round 2 Spaced");
+    assert!(inbox_with_spaces.join("mail-1760000090000-id723202.json").is_file());
+    assert!(relay.polled_mailbox_ids.lock().unwrap().iter().all(|&id| id == 7232));
+
+    // With secret webhook token: requires_host_invocation=true, no relaunch_argv, token never echoed
+    let wh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wh_addr = wh_listener.local_addr().unwrap();
+    let wh_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = wh_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+    relay.enqueue(make_signed_sealed_msg(
+        &[66u8; 32],
+        "coord@mail.sealedbyte.com",
+        &target_pk,
+        &target_email,
+        723203,
+        1_760_000_100_000,
+        "Secret Hook Mail",
+        "Body",
+    ));
+    let secret_tok = "tok_super_secret_rearm_999";
+    let wc3 = wrong_cwd.clone();
+    let cfg3 = cfg_with_spaces.clone();
+    let s3 = srv_str.clone();
+    let wh_url = format!("http://{wh_addr}/wake");
+    let r3 = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&wc3)
+            .args([
+                "wait",
+                "--once",
+                "--handoff-json",
+                "--config",
+                cfg3.to_str().unwrap(),
+                "--webhook-url",
+                &wh_url,
+                "--webhook-token",
+                secret_tok,
+                "--server",
+                &s3,
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    wh_task.abort();
+    assert!(r3.status.success());
+    let r3_out = String::from_utf8(r3.stdout).unwrap();
+    let r3_err = String::from_utf8(r3.stderr).unwrap();
+    assert!(r3_err.trim().is_empty(), "expected empty stderr, got: {r3_err}");
+    assert!(!r3_out.contains(secret_tok));
+    let env3: serde_json::Value = serde_json::from_str(r3_out.trim()).unwrap();
+    assert_eq!(env3["handoff"]["rearm"]["requires_host_invocation"], true);
+    assert!(env3["handoff"]["rearm"].get("relaunch_argv").is_none());
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_same_dir_daemon_status_stop_isolation_and_symlink_dotdot_config() {
+    let ws = unique_test_dir("daemon_iso_and_symlink");
+    let shared_dir = ws.join("shared");
+    fs::create_dir_all(&shared_dir).unwrap();
+    let cfg_a = shared_dir.join("a.json");
+    let cfg_b = shared_dir.join("b.json");
+    let (email_a, _) = setup_identity_at(&cfg_a, 7241, "alpha");
+    let (email_b, _) = setup_identity_at(&cfg_b, 7242, "beta");
+
+    let relay = MockRelay::start(7241).await;
+    let bin = env!("CARGO_BIN_EXE_agpop");
+    let srv_str = relay.addr.to_string();
+
+    // 1. Start daemon for A in `shared`
+    let ca = cfg_a.clone();
+    let s1 = srv_str.clone();
+    let start_a = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.args([
+            "daemon",
+            "start",
+            "--config",
+            ca.to_str().unwrap(),
+            "--sink-only",
+            "--server",
+            &s1,
+        ])
+        .output()
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(start_a.status.success(), "start_a: {}", String::from_utf8_lossy(&start_a.stderr));
+    let start_json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&start_a.stdout).trim()).unwrap();
+    assert_eq!(start_json["status"], "started");
+    assert_eq!(start_json["email"], email_a);
+    let pid_a = start_json["pid"].as_u64().unwrap() as u32;
+
+    // 2. Check status & stop for B in the SAME directory: must report stopped / not_running and NOT touch A!
+    let cb = cfg_b.clone();
+    let status_b = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.args(["daemon", "status", "--config", cb.to_str().unwrap()])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(status_b.status.success());
+    let sb_json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&status_b.stdout).trim()).unwrap();
+    assert_eq!(sb_json["status"], "stopped");
+
+    let cb2 = cfg_b.clone();
+    let eb2 = email_b.clone();
+    let stop_b = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.args([
+            "daemon",
+            "stop",
+            "--config",
+            cb2.to_str().unwrap(),
+            "--identity",
+            &eb2,
+        ])
+        .output()
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(stop_b.status.success());
+    let stop_b_json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&stop_b.stdout).trim()).unwrap();
+    assert_eq!(stop_b_json["status"], "not_running");
+
+    // 3. Verify A is STILL running cleanly under same PID, then cleanly stop A
+    let ca2 = cfg_a.clone();
+    let status_a = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.args(["daemon", "status", "--config", ca2.to_str().unwrap()])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(status_a.status.success());
+    let sa_json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&status_a.stdout).trim()).unwrap();
+    assert_eq!(sa_json["status"], "running");
+    assert_eq!(sa_json["pid"], pid_a);
+    assert_eq!(sa_json["email"], email_a);
+
+    let ca3 = cfg_a.clone();
+    let stop_a = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.args(["daemon", "stop", "--config", ca3.to_str().unwrap()])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(stop_a.status.success());
+    let stop_a_json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&stop_a.stdout).trim()).unwrap();
+    assert_eq!(stop_a_json["status"], "stopped");
+    assert_eq!(stop_a_json["pid"], pid_a);
+
+    // 4. Symlink + `..` E2E: CLI must open the exact OS-resolved file, never a lexical decoy
+    #[cfg(unix)]
+    {
+        let real_a = ws.join("os_path/real/a");
+        let real_other = ws.join("os_path/real/other");
+        let top_dir = ws.join("os_path/top");
+        let decoy_other = top_dir.join("other");
+        fs::create_dir_all(&real_a).unwrap();
+        fs::create_dir_all(&real_other).unwrap();
+        fs::create_dir_all(&decoy_other).unwrap();
+        let (real_other_email, _) = setup_identity_at(&real_other.join("identity.json"), 7243, "realother");
+        let _decoy = setup_identity_at(&decoy_other.join("identity.json"), 7244, "decoy");
+        let link = top_dir.join("link");
+        std::os::unix::fs::symlink(&real_a, &link).unwrap();
+
+        let symlink_dotdot_cfg = link.join("../other/identity.json");
+        let os_opened: agentpop::client::LocalIdentity =
+            serde_json::from_str(&fs::read_to_string(&symlink_dotdot_cfg).unwrap()).unwrap();
+        assert_eq!(os_opened.email.as_deref(), Some(real_other_email.as_str()));
+
+        let status_sym = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.args(["status", "--config", symlink_dotdot_cfg.to_str().unwrap()])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(status_sym.status.success(), "status_sym: {}", String::from_utf8_lossy(&status_sym.stderr));
+        let sym_json: serde_json::Value =
+            serde_json::from_str(String::from_utf8_lossy(&status_sym.stdout).trim()).unwrap();
+        assert_eq!(sym_json["email"], real_other_email);
+    }
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_unverified_daemon_pid_refused_without_killing_and_leaving_pid_files_untouched() {
+    let ws = unique_test_dir("unverified_daemon_pid");
+    let cfg = ws.join(".agpop/identity.json");
+    let (email, _) = setup_identity_at(&cfg, 7251, "guard");
+    let canon_cfg = resolve_absolute_path(&cfg);
+    let bin = env!("CARGO_BIN_EXE_agpop");
+
+    // Spawn an innocent non-agpop child process with misleading daemon-like command-line text
+    // that MUST NEVER be killed on any OS.
+    #[cfg(unix)]
+    let mut innocent = Command::new("sh")
+        .args([
+            "-c",
+            "sleep 30",
+            "agpop",
+            "wait",
+            "--forever",
+            "--config",
+            canon_cfg.to_str().unwrap(),
+            "--identity",
+            &email,
+        ])
+        .spawn()
+        .unwrap();
+    #[cfg(windows)]
+    let mut innocent = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "Start-Sleep -Seconds 30 # agpop wait --forever --config \"{}\" --identity {}",
+                canon_cfg.display(),
+                email
+            ),
+        ])
+        .spawn()
+        .unwrap();
+    let innocent_pid = innocent.id();
+
+    // Case A: legacy bare integer `daemon.pid`
+    let legacy_pid_path = ws.join(".agpop/daemon.pid");
+    fs::write(&legacy_pid_path, innocent_pid.to_string()).unwrap();
+
+    for act in ["status", "stop", "start"] {
+        let c = cfg.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            let mut argv = vec!["daemon", act, "--config", c.to_str().unwrap()];
+            if act == "start" {
+                argv.push("--sink-only");
+            }
+            cmd.args(&argv).output().unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(!out.status.success(), "legacy bare daemon.pid must fail for {act}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("manually"), "expected manual inspection hint for {act}: {err}");
+        assert!(innocent.try_wait().unwrap().is_none(), "innocent pid killed on legacy {act}!");
+        assert!(legacy_pid_path.exists(), "legacy daemon.pid deleted on {act}!");
+    }
+    let _ = fs::remove_file(&legacy_pid_path);
+
+    // Case B: valid JSON DaemonPidRecord pointing to a reused non-agpop PID
+    let tag = &sha256_hex(format!("{email}\0{}", 7251u64).as_bytes())[..16];
+    let typed_pid_path = ws.join(format!(".agpop/daemon-{tag}.pid"));
+    let rec = serde_json::json!({
+        "pid": innocent_pid,
+        "email": email,
+        "mailbox_id": 7251u64,
+        "config_path": canon_cfg.to_string_lossy(),
+    });
+    fs::write(&typed_pid_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+
+    for act in ["status", "stop", "start"] {
+        let c = cfg.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            let mut argv = vec!["daemon", act, "--config", c.to_str().unwrap()];
+            if act == "start" {
+                argv.push("--sink-only");
+            }
+            cmd.args(&argv).output().unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(!out.status.success(), "reused pid in JSON record must fail for {act}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("manual"), "expected manual inspection hint for {act}: {err}");
+        assert!(innocent.try_wait().unwrap().is_none(), "innocent pid killed on typed {act}!");
+        assert!(typed_pid_path.exists(), "daemon-{tag}.pid deleted on {act}!");
+    }
+
+    let _ = innocent.kill();
+    let _ = innocent.wait();
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_default_inbox_relaunch_argv_stays_pinned_under_conflicting_agpop_inbox_dir() {
+    let ws = unique_test_dir("default_inbox_relaunch");
+    let worker_ws = ws.join("worker");
+    let decoy_ws = ws.join("decoy");
+    let worker_cfg = worker_ws.join(".agpop/identity.json");
+    let decoy_cfg = decoy_ws.join(".agpop/identity.json");
+    let (worker_email, worker_pk) = setup_identity_at(&worker_cfg, 7261, "worker");
+    let _ = setup_identity_at(&decoy_cfg, 7262, "decoy");
+    let default_inbox = resolve_absolute_path(&worker_ws.join(".agpop/inbox"));
+    let other_empty_inbox = ws.join("other_empty_inbox");
+
+    let relay = MockRelay::start(7261).await;
+    relay.enqueue(make_signed_sealed_msg(
+        &[77u8; 32],
+        "coord@mail.sealedbyte.com",
+        &worker_pk,
+        &worker_email,
+        726101,
+        1_760_000_110_000,
+        "Default Inbox R1",
+        "Msg 1",
+    ));
+
+    let bin = env!("CARGO_BIN_EXE_agpop");
+    let srv_str = relay.addr.to_string();
+
+    // Round 1 uses default inbox (NO --inbox-dir passed)
+    let wc1 = worker_cfg.clone();
+    let s1 = srv_str.clone();
+    let r1 = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.args([
+            "wait",
+            "--once",
+            "--handoff-json",
+            "--config",
+            wc1.to_str().unwrap(),
+            "--server",
+            &s1,
+        ])
+        .output()
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(r1.status.success(), "r1 err: {}", String::from_utf8_lossy(&r1.stderr));
+    let env1: serde_json::Value =
+        serde_json::from_str(String::from_utf8(r1.stdout).unwrap().trim()).unwrap();
+    let relaunch_argv: Vec<String> = env1["handoff"]["rearm"]["relaunch_argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        relaunch_argv
+            .windows(2)
+            .any(|w| w[0] == "--inbox-dir" && w[1] == default_inbox.to_string_lossy().as_ref()),
+        "relaunch_argv must unconditionally pin default --inbox-dir: {relaunch_argv:?}"
+    );
+    assert!(
+        relaunch_argv
+            .windows(2)
+            .any(|w| w[0] == "--server" && w[1] == srv_str),
+        "relaunch_argv must include --server: {relaunch_argv:?}"
+    );
+
+    // Round 2 runs with conflicting AGPOP_INBOX_DIR (other empty dir, then decoy's standard inbox)
+    for (idx, conflicting_inbox) in [&other_empty_inbox, &decoy_ws.join(".agpop/inbox")]
+        .into_iter()
+        .enumerate()
+    {
+        let msg_id = 726102 + idx as u64;
+        let ts = 1_760_000_120_000 + idx as u64 * 1000;
+        relay.enqueue(make_signed_sealed_msg(
+            &[77u8; 32],
+            "coord@mail.sealedbyte.com",
+            &worker_pk,
+            &worker_email,
+            msg_id,
+            ts,
+            "Pinned Default R2",
+            "Msg 2",
+        ));
+        let argv2 = relaunch_argv.clone();
+        let ci = conflicting_inbox.clone();
+        let dw = decoy_ws.clone();
+        let r2 = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.current_dir(&dw)
+                .env("AGPOP_INBOX_DIR", &ci)
+                .env("AGPOP_CONFIG", dw.join(".agpop/identity.json"))
+                .args(&argv2)
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(r2.status.success(), "r2[{idx}] err: {}", String::from_utf8_lossy(&r2.stderr));
+        assert!(default_inbox.join(format!("mail-{ts}-id{msg_id}.json")).is_file());
+    }
+    assert!(!other_empty_inbox.exists(), "conflicting AGPOP_INBOX_DIR must not be created or written");
+    assert!(relay.polled_mailbox_ids.lock().unwrap().iter().all(|&id| id == 7261));
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_concurrent_daemon_start_and_interleaved_stop_restart() {
+    let ws = unique_test_dir("concurrent_daemon_ctl");
+    let cfg = ws.join(".agpop/identity.json");
+    let mailbox_id = 7271u64;
+    let (email, _) = setup_identity_at(&cfg, mailbox_id, "lockbot");
+    let tag = &sha256_hex(format!("{email}\0{mailbox_id}").as_bytes())[..16];
+    let pid_file = ws.join(format!(".agpop/daemon-{tag}.pid"));
+
+    let relay = MockRelay::start(mailbox_id).await;
+    let bin = env!("CARGO_BIN_EXE_agpop");
+    let srv_str = relay.addr.to_string();
+
+    // 1. Two concurrent `daemon start` calls for the same identity must serialize cleanly:
+    //    exactly one reports "started", the other reports "already_running", and both agree on 1 PID.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut start_tasks = Vec::new();
+    for _ in 0..2 {
+        let b = barrier.clone();
+        let c = cfg.clone();
+        let s = srv_str.clone();
+        start_tasks.push(tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.args([
+                "daemon",
+                "start",
+                "--config",
+                c.to_str().unwrap(),
+                "--sink-only",
+                "--server",
+                &s,
+            ]);
+            b.wait();
+            cmd.output().unwrap()
+        }));
+    }
+    let out1 = start_tasks.remove(0).await.unwrap();
+    let out2 = start_tasks.remove(0).await.unwrap();
+    assert!(out1.status.success(), "start1 err: {}", String::from_utf8_lossy(&out1.stderr));
+    assert!(out2.status.success(), "start2 err: {}", String::from_utf8_lossy(&out2.stderr));
+    let j1: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out1.stdout).trim()).unwrap();
+    let j2: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out2.stdout).trim()).unwrap();
+    let mut statuses = [j1["status"].as_str().unwrap(), j2["status"].as_str().unwrap()];
+    statuses.sort();
+    assert_eq!(statuses, ["already_running", "started"]);
+    let initial_pid = j1["pid"].as_u64().unwrap();
+    assert_eq!(initial_pid, j2["pid"].as_u64().unwrap());
+
+    let c_st = cfg.clone();
+    let st_out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.args(["daemon", "status", "--config", c_st.to_str().unwrap()])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(st_out.status.success());
+    let st_json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&st_out.stdout).trim()).unwrap();
+    assert_eq!(st_json["status"], "running");
+    assert_eq!(st_json["pid"].as_u64().unwrap(), initial_pid);
+
+    // 2. Interleaved `daemon stop` + `daemon start`: across simultaneous & tight staggers,
+    //    `stop` must never remove a newly started daemon's PID control file.
+    let mut observed_restarted_new_pid = false;
+    for stagger_ms in [0u64, 15, 45, 90] {
+        // Ensure a daemon is running before interleaving stop & start
+        let ce = cfg.clone();
+        let se = srv_str.clone();
+        let pre = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.args([
+                "daemon",
+                "start",
+                "--config",
+                ce.to_str().unwrap(),
+                "--sink-only",
+                "--server",
+                &se,
+            ])
+            .output()
+            .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(pre.status.success());
+        let pre_pid = serde_json::from_str::<serde_json::Value>(
+            String::from_utf8_lossy(&pre.stdout).trim(),
+        )
+        .unwrap()["pid"]
+            .as_u64()
+            .unwrap();
+
+        let b2 = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let b2_stop = b2.clone();
+        let c_stop = cfg.clone();
+        let stop_fut = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.args(["daemon", "stop", "--config", c_stop.to_str().unwrap()]);
+            b2_stop.wait();
+            cmd.output().unwrap()
+        });
+
+        let c_start = cfg.clone();
+        let s_start = srv_str.clone();
+        let start_fut = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.args([
+                "daemon",
+                "start",
+                "--config",
+                c_start.to_str().unwrap(),
+                "--sink-only",
+                "--server",
+                &s_start,
+            ]);
+            b2.wait();
+            if stagger_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(stagger_ms));
+            }
+            cmd.output().unwrap()
+        });
+
+        let stop_res = stop_fut.await.unwrap();
+        let start_res = start_fut.await.unwrap();
+        assert!(
+            stop_res.status.success(),
+            "interleaved stop failed: {}",
+            String::from_utf8_lossy(&stop_res.stderr)
+        );
+        assert!(
+            start_res.status.success(),
+            "interleaved start failed: {}",
+            String::from_utf8_lossy(&start_res.stderr)
+        );
+        let sj: serde_json::Value =
+            serde_json::from_str(String::from_utf8_lossy(&start_res.stdout).trim()).unwrap();
+
+        if sj["status"] == "started" {
+            let new_pid = sj["pid"].as_u64().unwrap();
+            assert_ne!(new_pid, pre_pid);
+            assert!(
+                pid_file.is_file(),
+                "new daemon pid file {} must NOT be removed by concurrent stop!",
+                pid_file.display()
+            );
+            let rec: serde_json::Value =
+                serde_json::from_slice(&fs::read(&pid_file).unwrap()).unwrap();
+            assert_eq!(rec["pid"].as_u64().unwrap(), new_pid);
+
+            let c_chk = cfg.clone();
+            let chk = tokio::task::spawn_blocking(move || {
+                let mut cmd = Command::new(bin);
+                clear_agpop_env(&mut cmd);
+                cmd.args(["daemon", "status", "--config", c_chk.to_str().unwrap()])
+                    .output()
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+            assert!(chk.status.success());
+            let chkj: serde_json::Value =
+                serde_json::from_str(String::from_utf8_lossy(&chk.stdout).trim()).unwrap();
+            assert_eq!(chkj["status"], "running");
+            assert_eq!(chkj["pid"].as_u64().unwrap(), new_pid);
+            observed_restarted_new_pid = true;
+        }
+    }
+    assert!(
+        observed_restarted_new_pid,
+        "expected at least one interleaved stop+start cycle to start a replacement daemon"
+    );
+
+    // Cleanly stop any remaining daemon
+    let c_end = cfg.clone();
+    let end_stop = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.args(["daemon", "stop", "--config", c_end.to_str().unwrap()])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(end_stop.status.success());
 
     let _ = fs::remove_dir_all(&ws);
 }

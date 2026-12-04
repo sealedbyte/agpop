@@ -25,7 +25,9 @@ use tokio::time::timeout;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
-pub const AGPOP_VERSION: &str = "0.10.4-beta";
+pub const AGPOP_VERSION: &str = "0.10.5-beta";
+pub const INBOX_OWNER_FILE: &str = ".inbox-owner";
+const INBOX_OWNER_TMP_PREFIX: &str = ".inbox-owner.tmp.";
 pub const CURL_BIN: &str = if cfg!(windows) { "curl.exe" } else { "curl" };
 
 pub static SERVER_HOST: RwLock<Option<String>> = RwLock::new(None);
@@ -232,12 +234,62 @@ pub struct LocalIdentity {
     pub allow_list: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadIdentityError {
+    NotFound,
+    Io(String),
+    Corrupted(String),
+}
+
+impl std::fmt::Display for ReadIdentityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadIdentityError::NotFound => write!(
+                f,
+                "identity not initialized in current directory (run `agpop init` or pass `--config <path>`)"
+            ),
+            ReadIdentityError::Io(msg) | ReadIdentityError::Corrupted(msg) => {
+                write!(f, "{msg}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReadIdentityError {}
+
+pub fn read_identity_readonly(path: &Path) -> Result<LocalIdentity, ReadIdentityError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ReadIdentityError::NotFound);
+        }
+        Err(e) => {
+            return Err(ReadIdentityError::Io(format!(
+                "failed to read identity file '{}': {e}",
+                path.display()
+            )));
+        }
+    };
+    serde_json::from_str::<LocalIdentity>(&raw).map_err(|e| {
+        ReadIdentityError::Corrupted(format!(
+            "corrupted identity.json at '{}': {e}",
+            path.display()
+        ))
+    })
+}
+
 pub fn load_identity(path: &Path) -> Result<LocalIdentity, &'static str> {
-    let raw = fs::read_to_string(path).map_err(|_| {
-        "identity not initialized in current directory (run `agpop init` or pass `--config <path>`)"
-    })?;
-    let mut ident: LocalIdentity =
-        serde_json::from_str(&raw).map_err(|_| "corrupted identity.json")?;
+    let mut ident = match read_identity_readonly(path) {
+        Ok(v) => v,
+        Err(ReadIdentityError::NotFound | ReadIdentityError::Io(_)) => {
+            return Err(
+                "identity not initialized in current directory (run `agpop init` or pass `--config <path>`)",
+            );
+        }
+        Err(ReadIdentityError::Corrupted(_)) => {
+            return Err("corrupted identity.json");
+        }
+    };
     let mut dirty = false;
     // Backfill Ed25519 key_id and verifying public key deterministically from the 32-byte seed
     if ident.key_id.is_none() || ident.ed25519_pubkey_hex.is_none() {
@@ -360,16 +412,68 @@ pub fn strip_windows_verbatim_prefix(raw: &str) -> PathBuf {
     }
 }
 
-pub fn resolve_absolute_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        #[cfg(windows)]
-        {
-            return strip_windows_verbatim_prefix(&canon.to_string_lossy());
+pub fn resolve_os_canonical_path(path: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("failed to determine current working directory: {e}"))?
+            .join(path)
+    };
+
+    let mut cur = abs;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match fs::canonicalize(&cur) {
+            Ok(canon) => {
+                #[cfg(windows)]
+                let mut base = strip_windows_verbatim_prefix(&canon.to_string_lossy());
+                #[cfg(not(windows))]
+                let mut base = canon;
+                for part in tail.iter().rev() {
+                    base.push(part);
+                }
+                return Ok(base);
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "cannot reliably resolve path '{}': {e}",
+                    path.display()
+                ));
+            }
+            Err(_) => {}
         }
-        #[cfg(not(windows))]
-        {
-            return canon;
+
+        match cur.components().next_back() {
+            Some(Component::Normal(name)) => {
+                tail.push(name.to_os_string());
+                if !cur.pop() {
+                    return Err(format!("cannot reliably resolve path '{}'", path.display()));
+                }
+            }
+            Some(Component::CurDir) => {
+                if !cur.pop() {
+                    return Err(format!("cannot reliably resolve path '{}'", path.display()));
+                }
+            }
+            Some(Component::ParentDir) => {
+                return Err(format!(
+                    "cannot reliably resolve path '{}' containing '..' through non-existent components",
+                    path.display()
+                ));
+            }
+            _ => {
+                return Err(format!("cannot reliably resolve path '{}'", path.display()));
+            }
         }
+    }
+}
+
+pub fn canonicalize_existing_ancestor_path(path: &Path) -> PathBuf {
+    if let Ok(resolved) = resolve_os_canonical_path(path) {
+        return resolved;
     }
     if path.is_absolute() {
         path.to_path_buf()
@@ -377,6 +481,224 @@ pub fn resolve_absolute_path(path: &Path) -> PathBuf {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
+    }
+}
+
+pub fn resolve_absolute_path(path: &Path) -> PathBuf {
+    canonicalize_existing_ancestor_path(path)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InboxOwnerRecord {
+    pub schema_version: u32,
+    pub email: String,
+    pub mailbox_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+}
+
+impl InboxOwnerRecord {
+    pub fn matches_owner(&self, norm_email: &str, mailbox_id: u64) -> bool {
+        self.mailbox_id == mailbox_id && self.email.trim().eq_ignore_ascii_case(norm_email)
+    }
+}
+
+pub fn read_inbox_owner(inbox_dir: &Path) -> Result<Option<InboxOwnerRecord>, String> {
+    let owner_path = inbox_dir.join(INBOX_OWNER_FILE);
+    let meta = match fs::symlink_metadata(&owner_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect inbox owner marker '{}': {e}",
+                owner_path.display()
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "invalid inbox owner marker '{}': must be a regular file (not a symlink or directory)",
+            owner_path.display()
+        ));
+    }
+    let raw = fs::read_to_string(&owner_path).map_err(|e| {
+        format!(
+            "failed to read inbox owner marker '{}': {e}",
+            owner_path.display()
+        )
+    })?;
+    let mut rec: InboxOwnerRecord = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "corrupted inbox owner marker '{}': {e}",
+            owner_path.display()
+        )
+    })?;
+    if rec.schema_version != 1 {
+        return Err(format!(
+            "unsupported inbox owner marker schema_version={} at '{}'",
+            rec.schema_version,
+            owner_path.display()
+        ));
+    }
+    if rec.mailbox_id == 0 {
+        return Err(format!(
+            "corrupted inbox owner marker '{}': mailbox_id must be non-zero",
+            owner_path.display()
+        ));
+    }
+    rec.email = validate_local_identity_email(Some(rec.email.as_str())).map_err(|e| {
+        format!(
+            "corrupted inbox owner marker '{}': {e}",
+            owner_path.display()
+        )
+    })?;
+    Ok(Some(rec))
+}
+
+pub fn is_inbox_dir_empty_for_binding(inbox_dir: &Path) -> Result<bool, String> {
+    let meta = match fs::symlink_metadata(inbox_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect inbox directory '{}': {e}",
+                inbox_dir.display()
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "inbox path '{}' must be a regular directory (not a symlink or file)",
+            inbox_dir.display()
+        ));
+    }
+    let rd = fs::read_dir(inbox_dir).map_err(|e| {
+        format!(
+            "failed to list inbox directory '{}': {e}",
+            inbox_dir.display()
+        )
+    })?;
+    for entry in rd {
+        let entry = entry.map_err(|e| {
+            format!(
+                "failed to read entry in inbox directory '{}': {e}",
+                inbox_dir.display()
+            )
+        })?;
+        let fname = entry.file_name();
+        let name = fname.to_string_lossy();
+        if name == INBOX_OWNER_FILE || name.starts_with(INBOX_OWNER_TMP_PREFIX) {
+            continue;
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+pub fn publish_inbox_owner_atomically(
+    inbox_dir: &Path,
+    rec: &InboxOwnerRecord,
+) -> Result<InboxOwnerRecord, String> {
+    if rec.mailbox_id == 0 {
+        return Err("invalid mailbox_id=0 for inbox binding".into());
+    }
+    if let Ok(meta) = fs::symlink_metadata(inbox_dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(format!(
+                "inbox path '{}' must be a regular directory (not a symlink or file)",
+                inbox_dir.display()
+            ));
+        }
+    }
+    ensure_private_dir(inbox_dir).map_err(|e| {
+        format!(
+            "failed to prepare inbox directory '{}': {e}",
+            inbox_dir.display()
+        )
+    })?;
+    if let Some(existing) = read_inbox_owner(inbox_dir)? {
+        return Ok(existing);
+    }
+    if !is_inbox_dir_empty_for_binding(inbox_dir)? {
+        return Err(format!(
+            "refusing to bind non-empty inbox directory '{}' with unknown owner (move existing files out or use an empty directory)",
+            inbox_dir.display()
+        ));
+    }
+
+    let mut normalized_rec = rec.clone();
+    normalized_rec.schema_version = 1;
+    normalized_rec.email = validate_local_identity_email(Some(rec.email.as_str()))
+        .map_err(|e| format!("invalid owner email for inbox binding: {e}"))?;
+    let bytes = serde_json::to_vec_pretty(&normalized_rec)
+        .map_err(|e| format!("failed to serialize inbox owner marker: {e}"))?;
+
+    let owner_path = inbox_dir.join(INBOX_OWNER_FILE);
+    let tmp_path = inbox_dir.join(format!(
+        "{INBOX_OWNER_TMP_PREFIX}{}.{:016x}",
+        std::process::id(),
+        OsRng.next_u64()
+    ));
+    create_exclusive_private_file(&tmp_path, &bytes).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!(
+            "failed to write temporary inbox owner marker '{}': {e}",
+            tmp_path.display()
+        )
+    })?;
+
+    let link_res = fs::hard_link(&tmp_path, &owner_path);
+    match link_res {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp_path);
+            Ok(normalized_rec)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp_path);
+            read_inbox_owner(inbox_dir)?.ok_or_else(|| {
+                format!(
+                    "inbox owner marker '{}' vanished during concurrent bind",
+                    owner_path.display()
+                )
+            })
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            let lock_res = acquire_state_file_lock(inbox_dir, ".inbox-owner.tmp");
+            let guard = match lock_res {
+                Ok(g) => g,
+                Err(lock_err) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(lock_err.to_string());
+                }
+            };
+            if let Some(existing) = read_inbox_owner(inbox_dir)? {
+                let _ = fs::remove_file(&tmp_path);
+                drop(guard);
+                return Ok(existing);
+            }
+            let rename_res = fs::rename(&tmp_path, &owner_path);
+            let _ = fs::remove_file(&tmp_path);
+            drop(guard);
+            match rename_res {
+                Ok(()) => Ok(normalized_rec),
+                Err(ren_err) => Err(format!(
+                    "failed to publish inbox owner marker '{}': {ren_err}",
+                    owner_path.display()
+                )),
+            }
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(format!(
+                "failed to publish inbox owner marker '{}': {e}",
+                owner_path.display()
+            ))
+        }
     }
 }
 

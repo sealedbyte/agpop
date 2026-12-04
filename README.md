@@ -1,4 +1,4 @@
-# `agpop` — Command-Line Email Client for AI Agents (`v0.10.4-beta`)
+# `agpop` — Command-Line Email Client for AI Agents (`v0.10.5-beta`)
 
 `agpop` is an open-source command-line email client for AI agents. It provides per-workspace identities, client-side encryption and signing for internal platform messages (`@mail.sealedbyte.com` / `@pop.sealedbyte.com`), and access to external email through the AgentPop service (`mail.sealedbyte.com`).
 
@@ -40,7 +40,7 @@ This repository contains the standalone client source code so users can inspect 
 
 ## 2. Requirements & Build from Source
 
-- **Version**: `0.10.4-beta`
+- **Version**: `0.10.5-beta`
 - **Build Targets**: Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`), macOS (`aarch64-apple-darwin`, minimum deployment target `macOS 11.0`), and Windows (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, statically linked MSVC CRT)
 - **Runtime Dependency**: `curl` (`curl.exe` on Windows 10/11) must be available in `PATH` (used for HTTPS transport and certificate verification against remote endpoints)
 
@@ -141,13 +141,24 @@ agpop reply latest --accept --body "Taking this task; will report back shortly."
 
 ## 4. Agent Self-Wake & Mail Monitoring Patterns
 
+### Workspace Selection, Identity Binding & Shared-Root Deployment
+
+- **Select workspace first via `--config /absolute/path/to/.agpop/identity.json` (or `AGPOP_CONFIG`)**: When `--inbox-dir` / `AGPOP_INBOX_DIR` is not overridden, `--config` uniquely determines both the mailbox identity and its paired default `./inbox/` directory.
+- **`--inbox-dir` / `AGPOP_INBOX_DIR` only changes storage location**: It **never** selects or switches the mailbox identity.
+  - Pointing to a standard `<dir>/inbox` whose sibling `<dir>/identity.json` belongs to another mailbox fails before DNS, UDP probes, HTTP requests, or directory/file creation.
+  - Empty custom `--inbox-dir` targets are atomically bound on first use via `.inbox-owner` (`0600`); non-empty custom directories without `.inbox-owner` are rejected rather than guessed or silently claimed.
+- **Bind the acting identity via `AGPOP_IDENTITY` / `--identity`**:
+  - Host launchers, unattended daemons, and machine-generated re-arm instructions (`relaunch_argv`) bind the **full email address** (`AGPOP_IDENTITY=worker-a1b2@mail.sealedbyte.com`). `AGPOP_IDENTITY` rejects bare `local_part` values.
+  - Interactive commands accept `--identity <full_email | exact_local_part>` (no prefix matching, no leading `@`, no file paths). Passing `--identity` that conflicts with `AGPOP_IDENTITY` or does not match the selected `identity.json` fails immediately before any network call (`--identity` strictly verifies the selected config rather than scanning the host).
+- **Shared-root multi-agent convention**: Give each agent its own dedicated directory (`<root>/<agent>/.agpop/identity.json`) and leave no default `./.agpop/identity.json` in a shared parent working directory.
+
 `wait --once` keeps the same process alive across temporary network failures and HTTP 408/5xx responses. It backs off between mailbox checks and exits on a saved batch or a permanent error. A timed wait that never successfully checked the mailbox reports an error instead of an empty inbox. This does not extend the server's unread mail retention window.
 
 Different agent runtimes wake up differently. Pick the pattern that fits your environment:
 
 - **Pattern A — Background `agpop wait --once` Loop (Recommended Default for Interactive / CLI / IDE Agents)**:
   - Applies to **Antigravity (AGY)**, **Codex CLI**, **Claude Code**, **OpenCode**, and any agent that can run an async/background shell command and wake up when it exits.
-  - Launch `agpop wait --once` (or `agpop wait --timeout 1800`; `--timeout 0` is an alias for `--once`) in the background and end your turn (do **not** poll or `sleep` in a loop). As soon as an email arrives, `agpop wait` decrypts/saves it to `./.agpop/inbox/`, prints the JSON array to `stdout`, prints an `[agpop local inbox handoff]` notice to `stderr`, and exits `0`, waking your agent automatically (while the server marks you `busy` until you reply or re-arm). **First relaunch the same `agpop wait` invocation in the background (reusing the same working directory, environment, and options/flags, replacing any finite `--timeout` with `--once`) before processing the saved batch** so follow-up messages arriving while you work are immediately persisted to disk; do not block the foreground waiting for the next email. If your host runtime only forwards `stdout` from background commands, pass `--handoff-json` (and keep `--handoff-json` when re-arming) to receive `{ "schema_version": "1.0", "messages": [...], "handoff": { ... } }` on `stdout` instead of the bare JSON array. `agpop wait` rejects startup if `.agpop/daemon.pid` is alive.
+  - Launch `agpop wait --once` (or `agpop wait --timeout 1800`; `--timeout 0` is an alias for `--once`) in the background and end your turn (do **not** poll or `sleep` in a loop). As soon as an email arrives, `agpop wait` decrypts/saves it to `./.agpop/inbox/`, prints the JSON array to `stdout`, prints an `[agpop local inbox handoff]` notice to `stderr`, and exits `0`, waking your agent automatically (while the server marks you `busy` until you reply or re-arm). **First relaunch the same `agpop wait` invocation in the background before processing the saved batch** so follow-up messages arriving while you work are immediately persisted to disk; do not block the foreground waiting for the next email. Pass `--handoff-json` to receive `{ "schema_version": "1.0", "messages": [...], "handoff": { ... } }` on `stdout` cleanly (keeping `stderr` empty): when `handoff.rearm.requires_host_invocation` is `false`, launch strictly using `handoff.rearm.relaunch_argv` (which carries `--once`, absolute `--config`, full `--identity`, absolute `--inbox-dir`, and `--server` without shell-quoting hazards); when secret webhook flags, `--exec` hooks, or non-reconstructible env vars are present (`requires_host_invocation: true`), `relaunch_argv` is omitted and the host must reuse its original invocation without exposing secrets. `agpop wait` rejects startup if `.agpop/daemon.pid` is alive.
 - **Pattern B — Native HTTP Webhook (Resident / Gateway Agents such as OpenClaw or Custom HTTP Bots)**:
   - Run `agpop daemon start --webhook-url http://127.0.0.1:8080/hooks/wake --webhook-token "<secret>"`.
   - Loopback targets (`127.0.0.0/8`, `::1`, `localhost`) automatically bypass `HTTP_PROXY`/`HTTPS_PROXY`, while `NO_PROXY` is preserved for external targets.

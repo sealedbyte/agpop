@@ -110,43 +110,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Ok(());
     }
 
-    let positionals = validate_subcommand_args(subcmd, &args)?;
-
-    let raw_server = flag_val(&args, "--server")
-        .or_else(|| std::env::var("AGPOP_SERVER").ok())
-        .unwrap_or_else(|| "mail.sealedbyte.com:443".to_string());
-    let raw_trimmed = raw_server
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/');
-    let server_str = if raw_trimmed.contains(':') {
-        raw_trimmed.to_string()
-    } else {
-        format!("{raw_trimmed}:443")
-    };
-    let host_only = server_str
-        .rsplit_once(':')
-        .map(|(h, _)| h.trim_matches(['[', ']']).to_string())
-        .unwrap_or_else(|| server_str.clone());
-    set_server_host(&host_only);
-
-    let is_local_only_cmd = matches!(subcmd, "inbox" | "auth")
-        || (subcmd == "daemon"
-            && matches!(
-                positionals.first().map(String::as_str),
-                Some("stop" | "status")
-            ));
     let wait_started = Instant::now();
-    let finite_wait = if subcmd == "wait" && !args.iter().any(|a| a == "--forever" || a == "--once") {
-        Some(flag_val(&args, "--timeout").and_then(|v| v.parse::<u64>().ok()).unwrap_or(60)).filter(|&secs| secs != 0)
-    } else { None };
-    let resolve = resolve_server_endpoint(&server_str, is_local_only_cmd);
-    let server_addr = if let Some(secs) = finite_wait {
-        timeout(Duration::from_secs(secs), resolve).await.map_err(|_| "wait deadline expired resolving server")??
-    } else { resolve.await? };
-
-    let config_path = resolve_config_path(&args);
+    let ctx = resolve_cli_execution_context_with_resolver(subcmd, &args, |srv, local| {
+        Box::pin(async move { resolve_server_endpoint(&srv, local).await })
+    })
+    .await?;
+    let positionals = ctx.positionals;
+    let server_str = ctx.server_str;
+    let server_addr = ctx.server_addr;
+    let finite_wait = ctx.finite_wait;
+    let config_path = ctx.preflight.canon_config;
+    let config_source = ctx.preflight.config_source;
+    let preflight_inbox = ctx.preflight.canon_inbox;
 
     match subcmd {
         "auth" => {
@@ -223,22 +198,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             println!("{}", serde_json::to_string_pretty(&val)?);
         }
         "pop" => {
-            let inbox_dir = flag_val(&args, "--inbox-dir")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var("AGPOP_INBOX_DIR").ok().map(PathBuf::from));
-            let msgs = cmd_wait_or_pop_with_opts(
+            let msgs = cmd_wait_or_pop_detailed_with_diag(
+                wait_started,
                 server_addr,
+                Some(server_str.as_str()),
                 &config_path,
                 Some(0),
                 false,
                 false,
                 true,
-                inbox_dir,
+                preflight_inbox,
                 None,
                 None,
                 None,
+                Some(config_source),
+                false,
             )
-            .await?;
+            .await?
+            .messages();
             println!("{}", serde_json::to_string(&msgs)?);
         }
         "wait" | "daemon" => {
@@ -263,11 +240,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .or_else(|| std::env::var("AGPOP_WEBHOOK_TOKEN").ok());
             let on_mail_cmd =
                 resolve_non_empty_wake_opt(&args, &["--exec", "--on-mail"], "AGPOP_ON_MAIL")?;
-            let inbox_dir = flag_val(&args, "--inbox-dir")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var("AGPOP_INBOX_DIR").ok().map(PathBuf::from));
+            let requires_host_invocation_from_opts = webhook_url.is_some()
+                || webhook_token.is_some()
+                || on_mail_cmd.is_some()
+                || has_non_reconstructible_wait_env();
+            let emit_startup_diag = (subcmd == "wait" && !handoff_json) || forever;
 
-            let batch = cmd_wait_or_pop_detailed(
+            let batch = cmd_wait_or_pop_detailed_with_diag(
                 wait_started,
                 server_addr,
                 Some(server_str.as_str()),
@@ -276,17 +255,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 forever,
                 sink_only,
                 false,
-                inbox_dir,
+                preflight_inbox,
                 webhook_url,
                 webhook_token,
                 on_mail_cmd,
+                Some(config_source),
+                emit_startup_diag,
             )
             .await?;
             if !forever {
                 let msgs = batch.messages();
                 if subcmd == "wait" {
-                    let handoff =
-                        build_wait_handoff_metadata(&batch, once, timeout_secs, handoff_json);
+                    let handoff = build_wait_handoff_metadata_with_opts(
+                        &batch,
+                        once,
+                        timeout_secs,
+                        handoff_json,
+                        Some(server_str.as_str()),
+                        sink_only,
+                        requires_host_invocation_from_opts,
+                    );
                     if handoff_json {
                         let envelope = WaitHandoffEnvelope {
                             schema_version: "1.0",
@@ -304,19 +292,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
         "inbox" => {
-            let inbox_dir = flag_val(&args, "--inbox-dir")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var("AGPOP_INBOX_DIR").ok().map(PathBuf::from))
-                .unwrap_or_else(|| default_inbox_dir(&config_path));
+            let inbox_dir = preflight_inbox.unwrap_or_else(|| default_inbox_dir(&config_path));
             let action = positionals.first().map(String::as_str).unwrap_or("list");
             let target = positionals.get(1).map(String::as_str);
             cmd_inbox(&inbox_dir, action, target)?;
         }
         "reply" => {
-            let inbox_dir = flag_val(&args, "--inbox-dir")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var("AGPOP_INBOX_DIR").ok().map(PathBuf::from))
-                .unwrap_or_else(|| default_inbox_dir(&config_path));
+            let inbox_dir = preflight_inbox.unwrap_or_else(|| default_inbox_dir(&config_path));
             let target = positionals.first().map(String::as_str).unwrap_or("latest");
             let seen = args.iter().any(|a| a == "--seen");
             let accept = args.iter().any(|a| a == "--accept");
@@ -491,17 +473,22 @@ fn print_usage() {
         "agpop v{AGPOP_VERSION} — Command-Line Email Client for AI Agents\n\
          Usage:\n  \
            agpop auth [login [--api-key-file <path> | --api-key-stdin] | status | logout]\n  \
-           agpop init --prefix <name> [--api-key-file <path> | --api-key-stdin | --anon] [--role <desc>] [--set <k=v>] [--no-env] [--host-label <lbl>] [--team-only] [--wait] [--force]\n  \
-           agpop status [--reveal]\n  \
-           agpop team [list | leave | --set-role <desc> | --set <k=v> | --unset <k> | --clear-attrs | --refresh-env | --clear-env | join [--api-key-file <path> | --api-key-stdin] [--role <desc>] [--team-only]]\n  \
-           agpop wait [--once | --timeout 60 | --forever] [--handoff-json] [--sink-only] [--inbox-dir <dir>] [--webhook-url <url>] [--webhook-token <tok>] [--exec '<cmd>']\n  \
-           agpop daemon [start | stop | status] [--sink-only] [--inbox-dir <dir>] [--webhook-url <url>] [--webhook-token <tok>] [--exec '<cmd>']\n  \
-           agpop pop\n  \
-           agpop inbox [list | read <index|latest|sender|file>]\n  \
-           agpop reply [index|latest|sender|file|path] [--seen | --accept] [--next <continue|handoff|blocked|done|fyi>] [--body <text> | --body-file <path> | stdin] [--subject <subj>]\n  \
-           agpop allow add | rm | set <@example.org> <sender@example.org> <@team>\n  \
-           agpop allow @team | list | clear\n  \
-           agpop send --to <addr | @role | @role-tag | @team> --subject <subj> [--next <continue|handoff|blocked|done|fyi>] [--body <text> | --body-file <path> | stdin]\n\n\
+           agpop init --prefix <name> [--config <path>] [--identity <email|local_part>] [--api-key-file <path> | --api-key-stdin | --anon] [--role <desc>] [--set <k=v>] [--no-env] [--host-label <lbl>] [--team-only] [--wait] [--force]\n  \
+           agpop status [--config <path>] [--identity <email|local_part>] [--reveal]\n  \
+           agpop team [--config <path>] [--identity <email|local_part>] [list | leave | --set-role <desc> | --set <k=v> | --unset <k> | --clear-attrs | --refresh-env | --clear-env | join [--api-key-file <path> | --api-key-stdin] [--role <desc>] [--team-only]]\n  \
+           agpop wait [--config <path>] [--identity <email|local_part>] [--once | --timeout 60 | --forever] [--handoff-json] [--sink-only] [--inbox-dir <dir>] [--webhook-url <url>] [--webhook-token <tok>] [--exec '<cmd>']\n  \
+           agpop daemon [start | stop | status] [--config <path>] [--identity <email|local_part>] [--sink-only] [--inbox-dir <dir>] [--webhook-url <url>] [--webhook-token <tok>] [--exec '<cmd>']\n  \
+           agpop pop [--config <path>] [--identity <email|local_part>] [--inbox-dir <dir>]\n  \
+           agpop inbox [list | read <index|latest|sender|file>] [--config <path>] [--identity <email|local_part>] [--inbox-dir <dir>]\n  \
+           agpop reply [index|latest|sender|file|path] [--config <path>] [--identity <email|local_part>] [--inbox-dir <dir>] [--seen | --accept] [--next <continue|handoff|blocked|done|fyi>] [--body <text> | --body-file <path> | stdin] [--subject <subj>]\n  \
+           agpop allow [--config <path>] [--identity <email|local_part>] add | rm | set <@example.org> <sender@example.org> <@team>\n  \
+           agpop allow [--config <path>] [--identity <email|local_part>] @team | list | clear\n  \
+           agpop send [--config <path>] [--identity <email|local_part>] --to <addr | @role | @role-tag | @team> --subject <subj> [--next <continue|handoff|blocked|done|fyi>] [--body <text> | --body-file <path> | stdin]\n\n\
+         Workspace & Identity Binding:\n  \
+           --config <path> / AGPOP_CONFIG=<path>       Selects identity.json (and its paired default inbox).\n  \
+           --identity <email|local_part>               Verifies the selected identity (not a machine-wide search).\n  \
+           AGPOP_IDENTITY=<full_email>                 Host-level full-email binding (rejects bare local_part).\n  \
+           --inbox-dir <dir> / AGPOP_INBOX_DIR=<dir>   Changes local storage path only; never selects identity.\n\n\
          Next-Step Flag (--next, sender's own next action for this thread):\n  \
            continue (I keep working; NOT asking recipient to continue), handoff (request recipient to take over; confirmed only on --accept),\n  \
            blocked (I am stuck / need help), done (my side is finished), fyi (info only; use --seen/--accept for receipts).\n  \
@@ -1314,7 +1301,17 @@ fn check_allowed_flags(
     Ok(positionals)
 }
 
+fn reject_duplicate_value_flags(args: &[String], flags: &[&str]) -> Result<(), String> {
+    for flag in flags {
+        if flag_vals(args, flag).len() > 1 {
+            return Err(format!("duplicate option '{flag}' is not allowed"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>, String> {
+    reject_duplicate_value_flags(args, &["--config", "--identity", "--inbox-dir"])?;
     match subcmd {
         "auth" => {
             let pos = check_allowed_flags(
@@ -1353,6 +1350,7 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
                 "--set",
                 "--server",
                 "--config",
+                "--identity",
             ],
             &[
                 "--wait",
@@ -1365,7 +1363,13 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
             ],
             0,
         ),
-        "status" => check_allowed_flags(args, 2, &["--server", "--config"], &["--reveal"], 0),
+        "status" => check_allowed_flags(
+            args,
+            2,
+            &["--server", "--config", "--identity"],
+            &["--reveal"],
+            0,
+        ),
         "team" => {
             let pos = check_allowed_flags(
                 args,
@@ -1379,6 +1383,7 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
                     "--api-key-file",
                     "--server",
                     "--config",
+                    "--identity",
                 ],
                 &[
                     "--team-only",
@@ -1451,7 +1456,13 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
             }
             Ok(pos)
         }
-        "pop" => check_allowed_flags(args, 2, &["--inbox-dir", "--server", "--config"], &[], 0),
+        "pop" => check_allowed_flags(
+            args,
+            2,
+            &["--inbox-dir", "--server", "--config", "--identity"],
+            &[],
+            0,
+        ),
         "wait" | "daemon" => {
             let max_pos = if subcmd == "daemon" { 1 } else { 0 };
             let pos = check_allowed_flags(
@@ -1467,6 +1478,7 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
                     "--inbox-dir",
                     "--server",
                     "--config",
+                    "--identity",
                 ],
                 &["--forever", "--once", "--sink-only", "--handoff-json"],
                 max_pos,
@@ -1496,8 +1508,13 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
             Ok(pos)
         }
         "inbox" => {
-            let pos =
-                check_allowed_flags(args, 2, &["--inbox-dir", "--server", "--config"], &[], 2)?;
+            let pos = check_allowed_flags(
+                args,
+                2,
+                &["--inbox-dir", "--server", "--config", "--identity"],
+                &[],
+                2,
+            )?;
             if let Some(act) = pos.first().map(String::as_str) {
                 if !matches!(act, "list" | "read" | "show" | "get") {
                     return Err(format!(
@@ -1528,6 +1545,7 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
                     "--next",
                     "--server",
                     "--config",
+                    "--identity",
                 ],
                 &["--seen", "--accept"],
                 1,
@@ -1551,7 +1569,13 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
             Ok(pos)
         }
         "allow" => {
-            let pos = check_allowed_flags(args, 2, &["--server", "--config"], &[], usize::MAX)?;
+            let pos = check_allowed_flags(
+                args,
+                2,
+                &["--server", "--config", "--identity"],
+                &[],
+                usize::MAX,
+            )?;
             if let Some(act) = pos.first().map(String::as_str) {
                 if act.eq_ignore_ascii_case("@team") {
                     if pos.len() > 1 {
@@ -1589,6 +1613,7 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
                     "--next",
                     "--server",
                     "--config",
+                    "--identity",
                 ],
                 &[],
                 0,
@@ -1630,17 +1655,658 @@ fn read_body_input(args: &[String]) -> Result<Option<String>, Box<dyn std::error
     Ok(None)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigSource {
+    Flag,
+    Env,
+    Cwd,
+}
+
+impl ConfigSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            ConfigSource::Flag => "flag",
+            ConfigSource::Env => "env",
+            ConfigSource::Cwd => "cwd",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IdentitySpec {
+    FullEmail(String),
+    LocalPart(String),
+}
+
+impl IdentitySpec {
+    fn display_str(&self) -> &str {
+        match self {
+            IdentitySpec::FullEmail(s) | IdentitySpec::LocalPart(s) => s.as_str(),
+        }
+    }
+
+    fn matches_email(&self, norm_email: &str) -> bool {
+        match self {
+            IdentitySpec::FullEmail(expected) => norm_email == expected,
+            IdentitySpec::LocalPart(expected_lp) => {
+                norm_email.split_once('@').map(|(lp, _)| lp) == Some(expected_lp.as_str())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ConfigIdentityState {
+    Missing,
+    Corrupted(String),
+    Pending,
+    Ready { id: u64, email: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboxOwnershipState {
+    NotChecked,
+    StandardSelf,
+    BoundToSelf,
+    UnboundEmpty,
+}
+
+#[derive(Debug, Clone)]
+struct PreflightContext {
+    canon_config: PathBuf,
+    config_source: ConfigSource,
+    #[cfg_attr(not(test), allow(dead_code))]
+    identity_constraint: Option<IdentitySpec>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    config_state: ConfigIdentityState,
+    canon_inbox: Option<PathBuf>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    inbox_ownership: InboxOwnershipState,
+}
+
+#[derive(Debug, Clone)]
+struct CliExecutionContext {
+    positionals: Vec<String>,
+    server_str: String,
+    server_addr: SocketAddr,
+    finite_wait: Option<u64>,
+    preflight: PreflightContext,
+}
+
+fn non_empty_env_var(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(v) => {
+            if v.trim().is_empty() {
+                Err(format!("environment variable '{name}' is set but empty"))
+            } else {
+                Ok(Some(v))
+            }
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("environment variable '{name}' contains invalid UTF-8"))
+        }
+    }
+}
+
 /// Strictly resolves identity.json from `--config <path>` (or `AGPOP_CONFIG`),
 /// defaulting to `./.agpop/identity.json` in the current working directory.
 /// Never falls back to shared global `$HOME` or `/tmp` paths to prevent multi-Agent collisions.
-fn resolve_config_path(args: &[String]) -> PathBuf {
-    if let Some(p) = flag_val(args, "--config").or_else(|| std::env::var("AGPOP_CONFIG").ok()) {
-        return PathBuf::from(p);
+fn resolve_config_with_source(args: &[String]) -> Result<(PathBuf, ConfigSource), String> {
+    if let Some(p) = flag_val(args, "--config") {
+        if p.trim().is_empty() {
+            return Err("option `--config` path cannot be empty".to_string());
+        }
+        return Ok((resolve_os_canonical_path(Path::new(&p))?, ConfigSource::Flag));
     }
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
+    if let Some(p) = non_empty_env_var("AGPOP_CONFIG")? {
+        return Ok((resolve_os_canonical_path(Path::new(&p))?, ConfigSource::Env));
+    }
+    let cwd_cfg = std::env::current_dir()
+        .map_err(|e| format!("failed to determine current working directory: {e}"))?
         .join(".agpop")
-        .join("identity.json")
+        .join("identity.json");
+    Ok((resolve_os_canonical_path(&cwd_cfg)?, ConfigSource::Cwd))
+}
+
+fn resolve_inbox_override(args: &[String]) -> Result<Option<PathBuf>, String> {
+    if let Some(p) = flag_val(args, "--inbox-dir") {
+        if p.trim().is_empty() {
+            return Err("option `--inbox-dir` cannot be empty".to_string());
+        }
+        return Ok(Some(resolve_os_canonical_path(Path::new(&p))?));
+    }
+    if let Some(p) = non_empty_env_var("AGPOP_INBOX_DIR")? {
+        return Ok(Some(resolve_os_canonical_path(Path::new(&p))?));
+    }
+    Ok(None)
+}
+
+fn is_valid_identity_local_part(lp: &str) -> bool {
+    !lp.is_empty()
+        && lp.len() <= 64
+        && lp
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+fn parse_identity_arg(
+    raw: &str,
+    require_full_email: bool,
+    label: &str,
+) -> Result<IdentitySpec, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} cannot be empty"));
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.to_ascii_lowercase().ends_with(".json")
+    {
+        return Err(format!(
+            "invalid {label} '{raw}': looks like a file path; `{label}` selects a mailbox identity (email or local_part) — pass `--config <path>` or set `AGPOP_CONFIG` for identity.json paths"
+        ));
+    }
+    if trimmed.starts_with('@') {
+        return Err(format!(
+            "invalid {label} '{raw}': omit leading '@' (pass `<local_part>` or full `<local_part>@<domain>`)"
+        ));
+    }
+    if trimmed.contains('@') {
+        let norm = validate_local_identity_email(Some(trimmed))
+            .map_err(|_| format!("invalid {label} '{raw}': expected valid email address"))?;
+        return Ok(IdentitySpec::FullEmail(norm));
+    }
+    if require_full_email {
+        return Err(format!(
+            "invalid {label} '{raw}': AGPOP_IDENTITY must bind a full email address (e.g. `worker-a1b2@mail.sealedbyte.com`), not a bare local_part"
+        ));
+    }
+    if !is_valid_identity_local_part(trimmed) {
+        return Err(format!(
+            "invalid {label} '{raw}': expected valid email or exact local_part (1..=64 chars of `[a-zA-Z0-9._+-]`)"
+        ));
+    }
+    Ok(IdentitySpec::LocalPart(trimmed.to_ascii_lowercase()))
+}
+
+fn resolve_identity_constraint(args: &[String]) -> Result<Option<IdentitySpec>, String> {
+    let env_spec = match non_empty_env_var("AGPOP_IDENTITY")? {
+        Some(v) => Some(parse_identity_arg(&v, true, "AGPOP_IDENTITY")?),
+        None => None,
+    };
+    let cli_spec = match flag_val(args, "--identity") {
+        Some(v) => Some(parse_identity_arg(&v, false, "--identity")?),
+        None => None,
+    };
+    match (env_spec, cli_spec) {
+        (Some(IdentitySpec::FullEmail(env_email)), Some(cli)) => {
+            let env_lp = env_email.split_once('@').map(|(a, _)| a).unwrap_or("");
+            let compatible = match &cli {
+                IdentitySpec::FullEmail(c) => c == &env_email,
+                IdentitySpec::LocalPart(lp) => lp == env_lp,
+            };
+            if !compatible {
+                return Err(format!(
+                    "identity conflict: environment AGPOP_IDENTITY='{env_email}' conflicts with CLI `--identity {}` (cannot silently override bound identity)",
+                    cli.display_str()
+                ));
+            }
+            Ok(Some(IdentitySpec::FullEmail(env_email)))
+        }
+        (Some(e), None) => Ok(Some(e)),
+        (None, Some(c)) => Ok(Some(c)),
+        (None, None) => Ok(None),
+        _ => unreachable!(),
+    }
+}
+
+fn inspect_config_identity_state(canon_config: &Path) -> ConfigIdentityState {
+    let ident = match read_identity_readonly(canon_config) {
+        Ok(i) => i,
+        Err(ReadIdentityError::NotFound) => return ConfigIdentityState::Missing,
+        Err(ReadIdentityError::Io(m) | ReadIdentityError::Corrupted(m)) => {
+            return ConfigIdentityState::Corrupted(m);
+        }
+    };
+    if ident.id == Some(0) {
+        return ConfigIdentityState::Corrupted("invalid mailbox id=0 in identity".to_string());
+    }
+    if ident
+        .email
+        .as_deref()
+        .is_some_and(|e| !e.trim().is_empty())
+    {
+        if let Err(e) = validate_local_identity_email(ident.email.as_deref()) {
+            return ConfigIdentityState::Corrupted(e.to_string());
+        }
+    }
+    let ready_email = validate_local_identity_email(ident.email.as_deref()).ok();
+    let ready_token = ident
+        .token
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .is_some();
+    match (ident.id, ready_email, ready_token) {
+        (Some(id), Some(email), true) => ConfigIdentityState::Ready { id, email },
+        _ => ConfigIdentityState::Pending,
+    }
+}
+
+fn format_identity_mismatch_err(
+    spec: &IdentitySpec,
+    actual_email: &str,
+    canon_config: &Path,
+    source: ConfigSource,
+) -> String {
+    format!(
+        "identity mismatch: requested '{}', but '{}' (source={}) belongs to '{}' (`--identity` strictly verifies the selected config and does not search the machine; pass `--config <path>` or set `AGPOP_CONFIG`)",
+        spec.display_str(),
+        canon_config.display(),
+        source.as_str(),
+        actual_email
+    )
+}
+
+fn describe_config_state_short(state: &ConfigIdentityState) -> String {
+    match state {
+        ConfigIdentityState::Ready { email, .. } => format!("'{email}'"),
+        ConfigIdentityState::Pending => "pending/unclaimed mailbox".to_string(),
+        ConfigIdentityState::Missing => "missing config".to_string(),
+        ConfigIdentityState::Corrupted(_) => "unreadable/corrupted mailbox".to_string(),
+    }
+}
+
+fn verify_inbox_ownership_readonly(
+    canon_config: &Path,
+    config_source: ConfigSource,
+    config_state: &ConfigIdentityState,
+    canon_inbox: &Path,
+) -> Result<InboxOwnershipState, String> {
+    if let Ok(meta) = fs::symlink_metadata(canon_inbox) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(format!(
+                "inbox path '{}' must be a regular directory (not a symlink or file)",
+                canon_inbox.display()
+            ));
+        }
+    }
+
+    let mut sibling_is_self = false;
+    if canon_inbox.file_name() == Some(std::ffi::OsStr::new("inbox")) {
+        if let Some(parent) = canon_inbox.parent() {
+            let sibling = resolve_os_canonical_path(&parent.join("identity.json"))?;
+            match inspect_config_identity_state(&sibling) {
+                ConfigIdentityState::Missing => {}
+                ConfigIdentityState::Corrupted(e) => {
+                    return Err(format!(
+                        "inbox ownership check failed: standard sibling identity '{}' for inbox '{}' is unreadable ({e}); actual mailbox cannot be read",
+                        sibling.display(),
+                        canon_inbox.display()
+                    ));
+                }
+                ConfigIdentityState::Pending => {
+                    if sibling == canon_config {
+                        sibling_is_self = true;
+                    } else {
+                        return Err(format!(
+                            "inbox ownership conflict: '{}' is paired with unclaimed/incomplete sibling identity '{}' (whereas selected config '{}' is {})",
+                            canon_inbox.display(),
+                            sibling.display(),
+                            canon_config.display(),
+                            describe_config_state_short(config_state)
+                        ));
+                    }
+                }
+                ConfigIdentityState::Ready {
+                    id: sib_id,
+                    email: sib_email,
+                } => {
+                    if sibling == canon_config {
+                        sibling_is_self = true;
+                    } else {
+                        match config_state {
+                            ConfigIdentityState::Ready { id, email }
+                                if *id == sib_id && *email == sib_email =>
+                            {
+                                sibling_is_self = true;
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "inbox ownership conflict: '{}' is the standard inbox paired with '{}' (mailbox '{}'), whereas selected config '{}' (source={}) is {}; `--inbox-dir` only changes storage location and does not select an identity — pass `--config {}` (or set AGPOP_CONFIG)",
+                                    canon_inbox.display(),
+                                    sibling.display(),
+                                    sib_email,
+                                    canon_config.display(),
+                                    config_source.as_str(),
+                                    describe_config_state_short(config_state),
+                                    sibling.display()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match read_inbox_owner(canon_inbox)? {
+        Some(rec) => {
+            if let ConfigIdentityState::Ready { id, email } = config_state {
+                if rec.matches_owner(email, *id) {
+                    return Ok(InboxOwnershipState::BoundToSelf);
+                }
+            }
+            Err(format!(
+                "inbox ownership conflict: '{}' is bound ('.inbox-owner') to '{}' (mailbox_id={}), whereas selected config '{}' (source={}) is {}",
+                canon_inbox.display(),
+                rec.email,
+                rec.mailbox_id,
+                canon_config.display(),
+                config_source.as_str(),
+                describe_config_state_short(config_state)
+            ))
+        }
+        None => {
+            if sibling_is_self {
+                Ok(InboxOwnershipState::StandardSelf)
+            } else if !is_inbox_dir_empty_for_binding(canon_inbox)? {
+                Err(format!(
+                    "inbox directory '{}' is non-empty and has no owner marker ('.inbox-owner'); refusing to guess ownership or silently claim existing files — move existing files out or use an empty directory",
+                    canon_inbox.display()
+                ))
+            } else {
+                Ok(InboxOwnershipState::UnboundEmpty)
+            }
+        }
+    }
+}
+
+fn ensure_custom_inbox_bound_if_needed(
+    canon_inbox: &Path,
+    canon_config: &Path,
+    config_source: ConfigSource,
+    config_state: &ConfigIdentityState,
+) -> Result<(), String> {
+    let ownership =
+        verify_inbox_ownership_readonly(canon_config, config_source, config_state, canon_inbox)?;
+    if ownership == InboxOwnershipState::UnboundEmpty {
+        if let ConfigIdentityState::Ready { id, email } = config_state {
+            let rec = InboxOwnerRecord {
+                schema_version: 1,
+                email: email.clone(),
+                mailbox_id: *id,
+                config_path: Some(canon_config.to_string_lossy().into_owned()),
+            };
+            let winner = publish_inbox_owner_atomically(canon_inbox, &rec)?;
+            if !winner.matches_owner(email, *id) {
+                return Err(format!(
+                    "inbox ownership conflict: '{}' was bound concurrently to '{}' (mailbox_id={}), whereas selected config '{}' belongs to '{}'",
+                    canon_inbox.display(),
+                    winner.email,
+                    winner.mailbox_id,
+                    canon_config.display(),
+                    email
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn preflight_local_context(
+    subcmd: &str,
+    positionals: &[String],
+    args: &[String],
+) -> Result<PreflightContext, String> {
+    let (canon_config, config_source) = resolve_config_with_source(args)?;
+    if subcmd == "auth" {
+        return Ok(PreflightContext {
+            canon_config,
+            config_source,
+            identity_constraint: None,
+            config_state: ConfigIdentityState::Missing,
+            canon_inbox: None,
+            inbox_ownership: InboxOwnershipState::NotChecked,
+        });
+    }
+
+    let identity_constraint = resolve_identity_constraint(args)?;
+    let config_state = inspect_config_identity_state(&canon_config);
+
+    if subcmd == "init" {
+        let force = args.iter().any(|a| a == "--force");
+        if let Some(ref spec) = identity_constraint {
+            match &config_state {
+                ConfigIdentityState::Corrupted(msg) => {
+                    return Err(format!(
+                        "cannot verify identity '{}': config '{}' (source={}) is corrupted ({msg}); actual mailbox cannot be read",
+                        spec.display_str(),
+                        canon_config.display(),
+                        config_source.as_str()
+                    ));
+                }
+                ConfigIdentityState::Missing => {
+                    return Err(format!(
+                        "cannot run `agpop init` while identity '{}' is bound and '{}' (source={}) does not exist (refusing to initialize a new identity under `--identity` / `AGPOP_IDENTITY`)",
+                        spec.display_str(),
+                        canon_config.display(),
+                        config_source.as_str()
+                    ));
+                }
+                ConfigIdentityState::Pending => {
+                    return Err(format!(
+                        "cannot verify identity '{}': '{}' (source={}) is still pending/unclaimed; refusing `agpop init` overwrite or mutation under active identity binding",
+                        spec.display_str(),
+                        canon_config.display(),
+                        config_source.as_str()
+                    ));
+                }
+                ConfigIdentityState::Ready { email, .. } => {
+                    if !spec.matches_email(email) {
+                        return Err(format_identity_mismatch_err(
+                            spec,
+                            email,
+                            &canon_config,
+                            config_source,
+                        ));
+                    }
+                    if force {
+                        return Err(format!(
+                            "refusing `agpop init --force` on '{}' while identity '{}' is bound (cannot replace bound identity)",
+                            canon_config.display(),
+                            email
+                        ));
+                    }
+                }
+            }
+        } else if !force {
+            if let ConfigIdentityState::Corrupted(msg) = &config_state {
+                return Err(format!(
+                    "refusing `agpop init` without `--force`: '{}' is unreadable/corrupted ({msg}); actual mailbox cannot be read",
+                    canon_config.display()
+                ));
+            }
+        }
+        return Ok(PreflightContext {
+            canon_config,
+            config_source,
+            identity_constraint,
+            config_state,
+            canon_inbox: None,
+            inbox_ownership: InboxOwnershipState::NotChecked,
+        });
+    }
+
+    match &config_state {
+        ConfigIdentityState::Missing => {
+            return Err(format!(
+                "identity not initialized at '{}' (source={}; run `agpop init` or pass `--config <path>`)",
+                canon_config.display(),
+                config_source.as_str()
+            ));
+        }
+        ConfigIdentityState::Corrupted(msg) => {
+            return Err(format!(
+                "cannot verify identity: config '{}' (source={}) is unreadable/corrupted ({msg}); actual mailbox cannot be read",
+                canon_config.display(),
+                config_source.as_str()
+            ));
+        }
+        ConfigIdentityState::Pending => {
+            if let Some(ref spec) = identity_constraint {
+                return Err(format!(
+                    "identity mismatch: requested '{}', but '{}' (source={}) is still pending/unclaimed (run `agpop init --wait` or pass `--config <path>`)",
+                    spec.display_str(),
+                    canon_config.display(),
+                    config_source.as_str()
+                ));
+            }
+            if matches!(subcmd, "inbox" | "daemon") {
+                return Err(format!(
+                    "account not ready yet at '{}' (run `agpop init --wait`)",
+                    canon_config.display()
+                ));
+            }
+        }
+        ConfigIdentityState::Ready { email, .. } => {
+            if let Some(ref spec) = identity_constraint {
+                if !spec.matches_email(email) {
+                    return Err(format_identity_mismatch_err(
+                        spec,
+                        email,
+                        &canon_config,
+                        config_source,
+                    ));
+                }
+            }
+        }
+    }
+
+    let daemon_action = if subcmd == "daemon" {
+        positionals.first().map(String::as_str)
+    } else {
+        None
+    };
+    let check_inbox = matches!(subcmd, "wait" | "pop" | "inbox" | "reply")
+        || (subcmd == "daemon" && matches!(daemon_action, None | Some("start")));
+    let bind_inbox = matches!(subcmd, "wait" | "pop")
+        || (subcmd == "daemon" && matches!(daemon_action, None | Some("start")));
+
+    let (canon_inbox, inbox_ownership) = if check_inbox {
+        let inbox = match resolve_inbox_override(args)? {
+            Some(p) => p,
+            None => resolve_os_canonical_path(&default_inbox_dir(&canon_config))?,
+        };
+        let ownership =
+            verify_inbox_ownership_readonly(&canon_config, config_source, &config_state, &inbox)?;
+        if bind_inbox && ownership == InboxOwnershipState::UnboundEmpty {
+            if let ConfigIdentityState::Ready { id, email } = &config_state {
+                let rec = InboxOwnerRecord {
+                    schema_version: 1,
+                    email: email.clone(),
+                    mailbox_id: *id,
+                    config_path: Some(canon_config.to_string_lossy().into_owned()),
+                };
+                let winner = publish_inbox_owner_atomically(&inbox, &rec)?;
+                if !winner.matches_owner(email, *id) {
+                    return Err(format!(
+                        "inbox ownership conflict: '{}' was bound concurrently to '{}' (mailbox_id={}), whereas selected config '{}' belongs to '{}'",
+                        inbox.display(),
+                        winner.email,
+                        winner.mailbox_id,
+                        canon_config.display(),
+                        email
+                    ));
+                }
+                (Some(inbox), InboxOwnershipState::BoundToSelf)
+            } else {
+                (Some(inbox), ownership)
+            }
+        } else {
+            (Some(inbox), ownership)
+        }
+    } else {
+        (None, InboxOwnershipState::NotChecked)
+    };
+
+    Ok(PreflightContext {
+        canon_config,
+        config_source,
+        identity_constraint,
+        config_state,
+        canon_inbox,
+        inbox_ownership,
+    })
+}
+
+async fn resolve_cli_execution_context_with_resolver<F, Fut>(
+    subcmd: &str,
+    args: &[String],
+    resolver: F,
+) -> Result<CliExecutionContext, Box<dyn std::error::Error + Send + Sync>>
+where
+    F: FnOnce(String, bool) -> Fut,
+    Fut: std::future::Future<
+        Output = Result<SocketAddr, Box<dyn std::error::Error + Send + Sync>>,
+    >,
+{
+    let positionals = validate_subcommand_args(subcmd, args)?;
+    let preflight = preflight_local_context(subcmd, &positionals, args)?;
+
+    let raw_server = flag_val(args, "--server")
+        .or_else(|| std::env::var("AGPOP_SERVER").ok())
+        .unwrap_or_else(|| "mail.sealedbyte.com:443".to_string());
+    let raw_trimmed = raw_server
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let server_str = if raw_trimmed.contains(':') {
+        raw_trimmed.to_string()
+    } else {
+        format!("{raw_trimmed}:443")
+    };
+    let host_only = server_str
+        .rsplit_once(':')
+        .map(|(h, _)| h.trim_matches(['[', ']']).to_string())
+        .unwrap_or_else(|| server_str.clone());
+    set_server_host(&host_only);
+
+    let is_local_only_cmd = matches!(subcmd, "inbox" | "auth")
+        || (subcmd == "daemon"
+            && matches!(
+                positionals.first().map(String::as_str),
+                Some("stop" | "status")
+            ));
+    let finite_wait = if subcmd == "wait" && !args.iter().any(|a| a == "--forever" || a == "--once")
+    {
+        Some(
+            flag_val(args, "--timeout")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(60),
+        )
+        .filter(|&secs| secs != 0)
+    } else {
+        None
+    };
+
+    let resolve_fut = resolver(server_str.clone(), is_local_only_cmd);
+    let server_addr = if let Some(secs) = finite_wait {
+        timeout(Duration::from_secs(secs), resolve_fut)
+            .await
+            .map_err(|_| "wait deadline expired resolving server")??
+    } else {
+        resolve_fut.await?
+    };
+
+    Ok(CliExecutionContext {
+        positionals,
+        server_str,
+        server_addr,
+        finite_wait,
+        preflight,
+    })
 }
 
 
@@ -1945,57 +2611,61 @@ async fn cmd_init_with_card(
     };
 
     let mut ident = if !force {
-        if let Ok(mut existing) = load_identity(config_path) {
-            if let (Some(_), Some(_)) = (existing.id, existing.token.as_ref()) {
-                if let Some(ref mut b) = reg_auth_buf {
-                    b.zeroize();
-                }
-                if let Some(ak) = api_key {
-                    let joined = join_team_for_identity_with_card(
-                        server_addr,
-                        config_path,
-                        &mut existing,
-                        ak,
-                        &merged_card,
-                        team_only,
-                    )
-                    .await?;
-                    println!("{joined}");
+        match read_identity_readonly(config_path) {
+            Ok(_) => {
+                let mut existing = load_identity(config_path)?;
+                if let (Some(_), Some(_)) = (existing.id, existing.token.as_ref()) {
+                    if let Some(ref mut b) = reg_auth_buf {
+                        b.zeroize();
+                    }
+                    if let Some(ak) = api_key {
+                        let joined = join_team_for_identity_with_card(
+                            server_addr,
+                            config_path,
+                            &mut existing,
+                            ak,
+                            &merged_card,
+                            team_only,
+                        )
+                        .await?;
+                        println!("{joined}");
+                        return Ok(());
+                    }
+                    if team_only || has_team_card {
+                        if team_only {
+                            existing.pending_team_only = Some(true);
+                        }
+                        if has_team_card {
+                            existing.pending_team_card = Some(merged_card);
+                            existing.pending_team_role = None;
+                        }
+                        save_identity(config_path, &existing)?;
+                        apply_post_claim_team_options(server_addr, config_path, &mut existing)
+                            .await?;
+                    }
+                    let out = serde_json::json!({
+                        "status": "ready",
+                        "email": existing.email.as_deref().unwrap_or(""),
+                        "key_id": existing.key_id.as_deref().unwrap_or(""),
+                        "config": config_path.display().to_string(),
+                    });
+                    println!("{out}");
                     return Ok(());
                 }
-                if team_only || has_team_card {
-                    if team_only {
-                        existing.pending_team_only = Some(true);
+                // If an explicit key (`--api-key-file` / `AGPOP_API_KEY` / `--pro-key`) is supplied,
+                // only reuse an unclaimed identity if it was explicitly created in `api_key` mode.
+                if reg_auth_buf.is_some() {
+                    if api_key.is_some() && existing.reg_auth_mode.as_deref() == Some("api_key") {
+                        existing
+                    } else {
+                        fresh_with_mode(prefix)
                     }
-                    if has_team_card {
-                        existing.pending_team_card = Some(merged_card);
-                        existing.pending_team_role = None;
-                    }
-                    save_identity(config_path, &existing)?;
-                    apply_post_claim_team_options(server_addr, config_path, &mut existing).await?;
-                }
-                let out = serde_json::json!({
-                    "status": "ready",
-                    "email": existing.email.as_deref().unwrap_or(""),
-                    "key_id": existing.key_id.as_deref().unwrap_or(""),
-                    "config": config_path.display().to_string(),
-                });
-                println!("{out}");
-                return Ok(());
-            }
-            // If an explicit key (`--api-key-file` / `AGPOP_API_KEY` / `--pro-key`) is supplied,
-            // only reuse an unclaimed identity if it was explicitly created in `api_key` mode.
-            if reg_auth_buf.is_some() {
-                if api_key.is_some() && existing.reg_auth_mode.as_deref() == Some("api_key") {
-                    existing
                 } else {
-                    fresh_with_mode(prefix)
+                    existing
                 }
-            } else {
-                existing
             }
-        } else {
-            fresh_with_mode(prefix)
+            Err(ReadIdentityError::NotFound) => fresh_with_mode(prefix),
+            Err(e) => return Err(e.to_string().into()),
         }
     } else {
         fresh_with_mode(prefix)
@@ -2366,6 +3036,7 @@ fn build_bounded_mail_envelope(
 
 /// Executes the local `--exec` / `--on-mail` hook with sanitized, bounded notification variables
 /// and an absolute `AGPOP_FILE` path, explicitly reporting both spawn failures and non-zero exit codes.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_mail_exec_hook(
     cmd_str: &str,
@@ -2379,6 +3050,55 @@ fn run_mail_exec_hook(
     key_id: &str,
     privkey_bytes: &[u8; 32],
     envelope: &WebhookEnvelope,
+    safe_from: &str,
+    safe_to: &str,
+    safe_subject: &str,
+    subject_truncated: bool,
+    body_excerpt: &str,
+    body_total_bytes: usize,
+    body_truncated: bool,
+    received_at_ms: u64,
+    msg_id: u64,
+) -> Result<(), String> {
+    run_mail_exec_hook_with_identity(
+        cmd_str,
+        server_endpoint,
+        config_path,
+        resolved_inbox_dir,
+        rel_path,
+        abs_file_path,
+        content_sha256,
+        event_id,
+        key_id,
+        privkey_bytes,
+        envelope,
+        None,
+        safe_from,
+        safe_to,
+        safe_subject,
+        subject_truncated,
+        body_excerpt,
+        body_total_bytes,
+        body_truncated,
+        received_at_ms,
+        msg_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mail_exec_hook_with_identity(
+    cmd_str: &str,
+    server_endpoint: &str,
+    config_path: &Path,
+    resolved_inbox_dir: &Path,
+    rel_path: &str,
+    abs_file_path: &Path,
+    content_sha256: &str,
+    event_id: &str,
+    key_id: &str,
+    privkey_bytes: &[u8; 32],
+    envelope: &WebhookEnvelope,
+    own_identity_email: Option<&str>,
     safe_from: &str,
     safe_to: &str,
     safe_subject: &str,
@@ -2424,6 +3144,10 @@ fn run_mail_exec_hook(
     let abs_inbox_str = resolve_absolute_path(resolved_inbox_dir)
         .to_string_lossy()
         .to_string();
+
+    if let Some(id_email) = own_identity_email {
+        hook_cmd.env("AGPOP_IDENTITY", id_email);
+    }
 
     let status_res = hook_cmd
         .env("AGPOP_SERVER", server_endpoint)
@@ -2509,27 +3233,912 @@ fn resolve_non_empty_wake_opt(
         .filter(|s| !s.is_empty()))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn ensure_no_live_daemon_for_wait(config_path: &Path) -> Result<(), String> {
-    let config_dir = config_path
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DaemonPidRecord {
+    pub pid: u32,
+    pub email: String,
+    pub mailbox_id: u64,
+    pub config_path: String,
+}
+
+fn daemon_identity_tag(email: &str, mailbox_id: u64) -> String {
+    let key = format!("{}\0{}", email.trim().to_ascii_lowercase(), mailbox_id);
+    sha256_hex(key.as_bytes())[..16].to_string()
+}
+
+fn daemon_ready_owner(canon_config: &Path) -> Option<(String, u64)> {
+    match inspect_config_identity_state(canon_config) {
+        ConfigIdentityState::Ready { id, email } => Some((email, id)),
+        _ => None,
+    }
+}
+
+fn daemon_control_paths(
+    canon_config: &Path,
+    ready_owner: Option<(&str, u64)>,
+) -> (PathBuf, PathBuf, Option<PathBuf>) {
+    let config_dir = canon_config
         .parent()
         .unwrap_or_else(|| Path::new(".agpop"));
-    let pid_path = config_dir.join("daemon.pid");
-    if let Ok(raw_pid) = fs::read_to_string(&pid_path) {
-        if let Ok(pid) = raw_pid.trim().parse::<u32>() {
-            if pid == std::process::id() {
-                return Ok(());
+    let is_standard_identity_file =
+        canon_config.file_name() == Some(std::ffi::OsStr::new("identity.json"));
+    if let Some((email, mailbox_id)) = ready_owner {
+        let tag = daemon_identity_tag(email, mailbox_id);
+        let pid_path = config_dir.join(format!("daemon-{tag}.pid"));
+        let log_path = config_dir.join(format!("daemon-{tag}.log"));
+        let legacy_pid_path = is_standard_identity_file.then(|| config_dir.join("daemon.pid"));
+        (pid_path, log_path, legacy_pid_path)
+    } else {
+        (
+            config_dir.join("daemon.pid"),
+            config_dir.join("daemon.log"),
+            None,
+        )
+    }
+}
+
+const DAEMON_CTL_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn daemon_lock_path(canon_config: &Path, ready_owner: Option<(&str, u64)>) -> PathBuf {
+    let config_dir = canon_config
+        .parent()
+        .unwrap_or_else(|| Path::new(".agpop"));
+    if let Some((email, mailbox_id)) = ready_owner {
+        let tag = daemon_identity_tag(email, mailbox_id);
+        config_dir.join(format!("daemon-{tag}.lock"))
+    } else {
+        config_dir.join("daemon.lock")
+    }
+}
+
+struct DaemonCtlLock {
+    _file: fs::File,
+}
+
+fn acquire_daemon_ctl_lock(lock_path: &Path, lock_timeout: Duration) -> Result<DaemonCtlLock, String> {
+    let file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(lock_path)
+                .map_err(|e| {
+                    format!(
+                        "failed to open daemon control lock '{}': {e}",
+                        lock_path.display()
+                    )
+                })?;
+            let _ = fs::set_permissions(lock_path, fs::Permissions::from_mode(0o600));
+            f
+        }
+        #[cfg(not(unix))]
+        {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_path)
+                .map_err(|e| {
+                    format!(
+                        "failed to open daemon control lock '{}': {e}",
+                        lock_path.display()
+                    )
+                })?
+        }
+    };
+
+    let deadline = Instant::now() + lock_timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(DaemonCtlLock { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(format!(
+                        "timed out acquiring daemon control lock '{}' after {}ms",
+                        lock_path.display(),
+                        lock_timeout.as_millis()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(15).min(deadline - now));
             }
-            if is_pid_alive(pid) {
+            Err(fs::TryLockError::Error(e)) => {
                 return Err(format!(
-                    "a background daemon (pid {pid}) is already polling this mailbox; run `agpop daemon stop` before using `agpop wait` or `agpop pop`"
+                    "failed to lock daemon control lock '{}': {e}",
+                    lock_path.display()
                 ));
             }
         }
-        // Clean up stale PID file left behind by an uncleanly terminated daemon
-        let _ = fs::remove_file(&pid_path);
+    }
+}
+
+struct DaemonPidLookup {
+    pid_path: PathBuf,
+    pid: u32,
+    is_legacy_bare: bool,
+    raw_bytes: Vec<u8>,
+}
+
+fn remove_daemon_pid_if_unchanged(lookup: &DaemonPidLookup) -> Result<bool, String> {
+    let current_bytes = match fs::read(&lookup.pid_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(format!(
+                "failed to verify daemon pid file '{}' before removal: {e}",
+                lookup.pid_path.display()
+            ));
+        }
+    };
+    if current_bytes != lookup.raw_bytes {
+        return Ok(false);
+    }
+    match fs::remove_file(&lookup.pid_path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!(
+            "failed to remove stale daemon pid file '{}': {e}",
+            lookup.pid_path.display()
+        )),
+    }
+}
+
+fn parse_daemon_pid_file(
+    path: &Path,
+    ready_owner: Option<(&str, u64)>,
+    allow_bare_legacy: bool,
+    mismatch_is_error: bool,
+) -> Result<Option<DaemonPidLookup>, String> {
+    let raw_bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "failed to read daemon pid file '{}': {e}",
+                path.display()
+            ));
+        }
+    };
+    let raw = String::from_utf8_lossy(&raw_bytes);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(rec) = serde_json::from_str::<DaemonPidRecord>(trimmed) {
+        if rec.pid == 0 {
+            return Err(format!(
+                "corrupted daemon pid record '{}': pid must be non-zero",
+                path.display()
+            ));
+        }
+        let rec_email = validate_local_identity_email(Some(rec.email.as_str())).map_err(|e| {
+            format!("corrupted daemon pid record '{}': {e}", path.display())
+        })?;
+        if let Some((expected_email, expected_id)) = ready_owner {
+            if rec.mailbox_id == expected_id && rec_email == expected_email {
+                return Ok(Some(DaemonPidLookup {
+                    pid_path: path.to_path_buf(),
+                    pid: rec.pid,
+                    is_legacy_bare: false,
+                    raw_bytes,
+                }));
+            }
+        }
+        if mismatch_is_error {
+            return Err(format!(
+                "daemon pid record '{}' belongs to '{}' (mailbox_id={}), not the active identity",
+                path.display(),
+                rec_email,
+                rec.mailbox_id
+            ));
+        }
+        return Ok(None);
+    }
+    if allow_bare_legacy {
+        if let Ok(pid) = trimmed.parse::<u32>() {
+            if pid > 0 {
+                return Ok(Some(DaemonPidLookup {
+                    pid_path: path.to_path_buf(),
+                    pid,
+                    is_legacy_bare: true,
+                    raw_bytes,
+                }));
+            }
+        }
+    }
+    Err(format!(
+        "corrupted or unrecognized daemon pid file '{}'",
+        path.display()
+    ))
+}
+
+fn read_owned_daemon_pid(
+    canon_config: &Path,
+    ready_owner: Option<(&str, u64)>,
+) -> Result<Option<DaemonPidLookup>, String> {
+    let (pid_path, _log_path, legacy_pid_path) = daemon_control_paths(canon_config, ready_owner);
+    if let Some(found) = parse_daemon_pid_file(
+        &pid_path,
+        ready_owner,
+        ready_owner.is_none(),
+        true,
+    )? {
+        return Ok(Some(found));
+    }
+    if let Some(legacy_path) = legacy_pid_path {
+        if let Some(found) = parse_daemon_pid_file(&legacy_path, ready_owner, true, false)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+fn normalize_path_for_daemon_compare(raw: &str, is_windows: bool) -> String {
+    if is_windows {
+        let trimmed = raw
+            .strip_prefix(r"\\?\UNC\")
+            .map(|rest| format!(r"\\{rest}"))
+            .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+            .unwrap_or_else(|| raw.to_string());
+        trimmed.to_ascii_lowercase()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn is_expected_agpop_executable_path(
+    exe_path: &Path,
+    current_exe: Option<&Path>,
+    is_windows: bool,
+) -> bool {
+    let raw = exe_path.as_os_str().to_string_lossy();
+    if raw.trim().is_empty() {
+        return false;
+    }
+    if let Some(cur) = current_exe {
+        let exe_norm = normalize_path_for_daemon_compare(raw.as_ref(), is_windows);
+        let cur_norm =
+            normalize_path_for_daemon_compare(&cur.to_string_lossy(), is_windows);
+        if !cur_norm.is_empty() && exe_norm == cur_norm {
+            return true;
+        }
+        if let (Ok(canon_exe), Ok(canon_cur)) = (fs::canonicalize(exe_path), fs::canonicalize(cur)) {
+            let ce =
+                normalize_path_for_daemon_compare(&canon_exe.to_string_lossy(), is_windows);
+            let cc =
+                normalize_path_for_daemon_compare(&canon_cur.to_string_lossy(), is_windows);
+            if ce == cc {
+                return true;
+            }
+        }
+    }
+    let check_name = |p: &Path| -> bool {
+        if is_windows {
+            let s = p.to_string_lossy();
+            let base = s.rsplit(['/', '\\']).next().unwrap_or("");
+            base.eq_ignore_ascii_case("agpop.exe")
+        } else {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name == "agpop")
+        }
+    };
+    if check_name(exe_path) {
+        return true;
+    }
+    if let Ok(canon_exe) = fs::canonicalize(exe_path) {
+        if check_name(&canon_exe) {
+            return true;
+        }
+    }
+    false
+}
+
+fn verify_daemon_argv_strict(
+    argv: &[String],
+    canon_config: &Path,
+    expected_email: &str,
+    is_windows: bool,
+) -> Result<(), String> {
+    if argv.len() < 3 || argv[1] != "wait" {
+        return Err(format!(
+            "process argv does not invoke `agpop wait --forever` for '{expected_email}'"
+        ));
+    }
+
+    const VALUE_FLAGS: &[&str] = &[
+        "--timeout",
+        "--webhook-url",
+        "--callback-url",
+        "--webhook-token",
+        "--exec",
+        "--on-mail",
+        "--inbox-dir",
+        "--server",
+        "--config",
+        "--identity",
+    ];
+    const BOOL_FLAGS: &[&str] = &["--forever", "--once", "--sink-only", "--handoff-json"];
+
+    let mut seen_forever = false;
+    let mut cfg_val: Option<String> = None;
+    let mut id_val: Option<String> = None;
+
+    let mut i = 2usize;
+    while i < argv.len() {
+        let tok = &argv[i];
+        if let Some((flag, inline_val)) = tok.split_once('=') {
+            if !VALUE_FLAGS.contains(&flag) {
+                return Err(format!(
+                    "process argv contains unsupported flag '{flag}' for daemon wait"
+                ));
+            }
+            if flag == "--config" {
+                if cfg_val.is_some() {
+                    return Err("process argv contains duplicate `--config` flag".to_string());
+                }
+                cfg_val = Some(inline_val.to_string());
+            } else if flag == "--identity" {
+                if id_val.is_some() {
+                    return Err("process argv contains duplicate `--identity` flag".to_string());
+                }
+                id_val = Some(inline_val.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if VALUE_FLAGS.contains(&tok.as_str()) {
+            let val = argv
+                .get(i + 1)
+                .ok_or_else(|| format!("process argv flag '{tok}' is missing its value"))?;
+            if tok == "--config" {
+                if cfg_val.is_some() {
+                    return Err("process argv contains duplicate `--config` flag".to_string());
+                }
+                cfg_val = Some(val.clone());
+            } else if tok == "--identity" {
+                if id_val.is_some() {
+                    return Err("process argv contains duplicate `--identity` flag".to_string());
+                }
+                id_val = Some(val.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if BOOL_FLAGS.contains(&tok.as_str()) {
+            if tok == "--forever" {
+                seen_forever = true;
+            } else if tok == "--once" || tok == "--handoff-json" {
+                return Err(format!(
+                    "process argv contains non-daemon wait flag '{tok}'"
+                ));
+            }
+            i += 1;
+            continue;
+        }
+        return Err(format!(
+            "process argv contains unexpected token '{tok}' instead of valid daemon wait flags"
+        ));
+    }
+
+    if !seen_forever {
+        return Err("process argv is missing `--forever`".to_string());
+    }
+    let Some(actual_cfg) = cfg_val else {
+        return Err("process argv is missing `--config`".to_string());
+    };
+    let Some(actual_id) = id_val else {
+        return Err("process argv is missing `--identity`".to_string());
+    };
+
+    let expected_cfg_norm =
+        normalize_path_for_daemon_compare(&canon_config.to_string_lossy(), is_windows);
+    let actual_cfg_norm = normalize_path_for_daemon_compare(&actual_cfg, is_windows);
+    let cfg_matches = actual_cfg_norm == expected_cfg_norm
+        || resolve_os_canonical_path(Path::new(&actual_cfg))
+            .ok()
+            .is_some_and(|resolved| {
+                normalize_path_for_daemon_compare(&resolved.to_string_lossy(), is_windows)
+                    == expected_cfg_norm
+            });
+    if !cfg_matches {
+        return Err(format!(
+            "process `--config` '{}' does not match '{}'",
+            actual_cfg,
+            canon_config.display()
+        ));
+    }
+    if !actual_id.eq_ignore_ascii_case(expected_email) {
+        return Err(format!(
+            "process `--identity` '{}' does not match '{expected_email}'",
+            actual_id
+        ));
     }
     Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_cmdline_argv(cmdline: &str) -> Vec<String> {
+    let chars: Vec<char> = cmdline.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut argv = Vec::new();
+
+    // Skip leading whitespace before argv[0]
+    while i < n && (chars[i] == ' ' || chars[i] == '\t') {
+        i += 1;
+    }
+    if i >= n {
+        return argv;
+    }
+
+    // Parse argv[0]: quotes toggle literal mode, NO backslash escaping per CommandLineToArgvW
+    let mut arg0 = String::new();
+    let mut in_quotes = false;
+    while i < n {
+        let ch = chars[i];
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            i += 1;
+        } else if !in_quotes && (ch == ' ' || ch == '\t') {
+            break;
+        } else {
+            arg0.push(ch);
+            i += 1;
+        }
+    }
+    argv.push(arg0);
+
+    // Parse remaining argv[1..] with full MSVC / CommandLineToArgvW backslash + quote rules
+    while i < n {
+        while i < n && (chars[i] == ' ' || chars[i] == '\t') {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let mut arg = String::new();
+        let mut in_q = false;
+        while i < n {
+            let mut bs = 0usize;
+            while i < n && chars[i] == '\\' {
+                bs += 1;
+                i += 1;
+            }
+            if i < n && chars[i] == '"' {
+                for _ in 0..(bs / 2) {
+                    arg.push('\\');
+                }
+                if bs.is_multiple_of(2) {
+                    if in_q && i + 1 < n && chars[i + 1] == '"' {
+                        arg.push('"');
+                        i += 2;
+                    } else {
+                        in_q = !in_q;
+                        i += 1;
+                    }
+                } else {
+                    arg.push('"');
+                    i += 1;
+                }
+            } else {
+                for _ in 0..bs {
+                    arg.push('\\');
+                }
+                if i >= n {
+                    break;
+                }
+                if !in_q && (chars[i] == ' ' || chars[i] == '\t') {
+                    break;
+                }
+                arg.push(chars[i]);
+                i += 1;
+            }
+        }
+        argv.push(arg);
+    }
+
+    argv
+}
+
+#[cfg(any(windows, test))]
+#[derive(serde::Deserialize)]
+struct WindowsProcessInfo {
+    #[serde(rename = "ExecutablePath")]
+    executable_path: Option<String>,
+    #[serde(rename = "CommandLine")]
+    command_line: Option<String>,
+}
+
+#[cfg(any(windows, test))]
+fn verify_windows_daemon_process_fields(
+    exe_path: Option<&str>,
+    cmdline: Option<&str>,
+    canon_config: &Path,
+    expected_email: &str,
+    current_exe: Option<&Path>,
+) -> Result<(), String> {
+    let exe_str = exe_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Windows process ExecutablePath is missing or empty".to_string())?;
+    let cmd_str = cmdline
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Windows process CommandLine is missing or empty".to_string())?;
+    if !is_expected_agpop_executable_path(Path::new(exe_str), current_exe, true) {
+        return Err(format!(
+            "process executable '{exe_str}' is not the expected agpop binary"
+        ));
+    }
+    let argv = parse_windows_cmdline_argv(cmd_str);
+    verify_daemon_argv_strict(&argv, canon_config, expected_email, true)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_procargs2(raw: &[u8]) -> Result<(String, Vec<String>), String> {
+    if raw.len() < 4 {
+        return Err("KERN_PROCARGS2 buffer too short".to_string());
+    }
+    let argc = i32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if argc <= 0 || argc > 8192 {
+        return Err(format!("invalid KERN_PROCARGS2 argc: {argc}"));
+    }
+    let rest = &raw[4..];
+    let Some(exec_end) = rest.iter().position(|&b| b == 0) else {
+        return Err("malformed KERN_PROCARGS2 exec_path".to_string());
+    };
+    let exec_path = String::from_utf8_lossy(&rest[..exec_end]).into_owned();
+    let mut pos = exec_end + 1;
+    while pos < rest.len() && rest[pos] == 0 {
+        pos += 1;
+    }
+    let mut argv = Vec::with_capacity(argc as usize);
+    for idx in 0..(argc as usize) {
+        let Some(rel_end) = rest[pos..].iter().position(|&b| b == 0) else {
+            return Err(format!("truncated KERN_PROCARGS2 argv[{idx}]"));
+        };
+        argv.push(String::from_utf8_lossy(&rest[pos..pos + rel_end]).into_owned());
+        pos += rel_end + 1;
+    }
+    Ok((exec_path, argv))
+}
+
+#[cfg(target_os = "linux")]
+fn verify_live_daemon_process(
+    pid: u32,
+    canon_config: &Path,
+    expected_email: &str,
+) -> Result<(), String> {
+    let raw_exe = fs::read_link(format!("/proc/{pid}/exe"))
+        .map_err(|e| format!("unable to read /proc/{pid}/exe: {e}"))?;
+    let raw_exe_str = raw_exe.to_string_lossy();
+    let clean_exe_str = raw_exe_str
+        .strip_suffix(" (deleted)")
+        .unwrap_or(raw_exe_str.as_ref());
+    let current_exe = std::env::current_exe().ok();
+    if !is_expected_agpop_executable_path(Path::new(clean_exe_str), current_exe.as_deref(), false)
+    {
+        return Err(format!(
+            "pid {pid} executable '{clean_exe_str}' is not the expected agpop binary"
+        ));
+    }
+
+    let cmdline_bytes = fs::read(format!("/proc/{pid}/cmdline"))
+        .map_err(|e| format!("unable to read /proc/{pid}/cmdline: {e}"))?;
+    let trimmed_bytes = match cmdline_bytes.last() {
+        Some(0) => &cmdline_bytes[..cmdline_bytes.len() - 1],
+        _ => &cmdline_bytes[..],
+    };
+    let argv: Vec<String> = trimmed_bytes
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    verify_daemon_argv_strict(&argv, canon_config, expected_email, false)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_live_daemon_process(
+    pid: u32,
+    canon_config: &Path,
+    expected_email: &str,
+) -> Result<(), String> {
+    let pid_i32 = i32::try_from(pid)
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| format!("invalid pid {pid}"))?;
+    extern "C" {
+        fn proc_pidpath(pid: i32, buffer: *mut u8, buffersize: u32) -> i32;
+        fn sysctl(
+            name: *const i32,
+            namelen: u32,
+            oldp: *mut u8,
+            oldlenp: *mut usize,
+            newp: *const u8,
+            newlen: usize,
+        ) -> i32;
+    }
+
+    let mut path_buf = vec![0u8; 4096];
+    // SAFETY: `path_buf` is 4096 writable bytes matching `buffersize`.
+    let n = unsafe { proc_pidpath(pid_i32, path_buf.as_mut_ptr(), path_buf.len() as u32) };
+    if n <= 0 || (n as usize) > path_buf.len() {
+        return Err(format!(
+            "proc_pidpath failed for pid {pid}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let kernel_exe = String::from_utf8_lossy(&path_buf[..n as usize]).into_owned();
+    let current_exe = std::env::current_exe().ok();
+    if !is_expected_agpop_executable_path(Path::new(&kernel_exe), current_exe.as_deref(), false) {
+        return Err(format!(
+            "pid {pid} executable '{kernel_exe}' is not the expected agpop binary"
+        ));
+    }
+
+    // CTL_KERN = 1, KERN_PROCARGS2 = 49
+    let mib: [i32; 3] = [1, 49, pid_i32];
+    let mut size: usize = 0;
+    // SAFETY: Standard BSD sysctl size query with null oldp.
+    if unsafe {
+        sysctl(
+            mib.as_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null(),
+            0,
+        )
+    } != 0
+        || size < 4
+    {
+        return Err(format!(
+            "sysctl(KERN_PROCARGS2) size query failed for pid {pid}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut buf = vec![0u8; size.saturating_add(1024)];
+    let mut out_len = buf.len();
+    // SAFETY: `buf` is `out_len` writable bytes matching `sysctl` contract.
+    if unsafe {
+        sysctl(
+            mib.as_ptr(),
+            3,
+            buf.as_mut_ptr(),
+            &mut out_len,
+            std::ptr::null(),
+            0,
+        )
+    } != 0
+    {
+        return Err(format!(
+            "sysctl(KERN_PROCARGS2) read failed for pid {pid}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let (exec_path, argv) = parse_macos_procargs2(&buf[..out_len])?;
+    if !is_expected_agpop_executable_path(Path::new(&exec_path), current_exe.as_deref(), false) {
+        return Err(format!(
+            "pid {pid} KERN_PROCARGS2 exec_path '{exec_path}' is not the expected agpop binary"
+        ));
+    }
+    verify_daemon_argv_strict(&argv, canon_config, expected_email, false)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn verify_live_daemon_process(
+    pid: u32,
+    canon_config: &Path,
+    expected_email: &str,
+) -> Result<(), String> {
+    let comm_out = std::process::Command::new("ps")
+        .args(["-ww", "-o", "comm=", "-p", &pid.to_string()])
+        .output()
+        .map_err(|e| format!("unable to inspect pid {pid} comm via ps: {e}"))?;
+    if !comm_out.status.success() {
+        return Err(format!("ps comm lookup failed for pid {pid}"));
+    }
+    let comm_path = String::from_utf8_lossy(&comm_out.stdout).trim().to_string();
+    let current_exe = std::env::current_exe().ok();
+    if !is_expected_agpop_executable_path(Path::new(&comm_path), current_exe.as_deref(), false) {
+        return Err(format!(
+            "pid {pid} executable '{comm_path}' is not the expected agpop binary"
+        ));
+    }
+
+    let out = std::process::Command::new("ps")
+        .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .map_err(|e| format!("unable to inspect pid {pid} args via ps: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("ps args lookup failed for pid {pid}"));
+    }
+    let cmdline = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let argv: Vec<String> = cmdline.split_whitespace().map(str::to_string).collect();
+    verify_daemon_argv_strict(&argv, canon_config, expected_email, false)
+}
+
+#[cfg(windows)]
+fn verify_live_daemon_process(
+    pid: u32,
+    canon_config: &Path,
+    expected_email: &str,
+) -> Result<(), String> {
+    let ps_cmd = format!(
+        "$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction Stop | Select-Object ExecutablePath,CommandLine; if ($null -ne $p) {{ $p | ConvertTo-Json -Compress }}"
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+        .output()
+        .map_err(|e| format!("unable to inspect pid {pid}: {e}"))?;
+    if !out.status.success() {
+        let err_txt = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "process inspection failed for pid {pid}: {}",
+            err_txt.trim()
+        ));
+    }
+    let raw_json = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw_json.is_empty() {
+        return Err(format!(
+            "process inspection returned no Win32_Process record for pid {pid}"
+        ));
+    }
+    let info: WindowsProcessInfo = serde_json::from_str(&raw_json).map_err(|e| {
+        format!("failed to parse Win32_Process metadata for pid {pid}: {e}")
+    })?;
+    let current_exe = std::env::current_exe().ok();
+    verify_windows_daemon_process_fields(
+        info.executable_path.as_deref(),
+        info.command_line.as_deref(),
+        canon_config,
+        expected_email,
+        current_exe.as_deref(),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PidLiveness {
+    Alive,
+    Dead,
+    Unknown(String),
+}
+
+fn check_live_daemon_for_ctl_with<FProbe, FVerify>(
+    lookup: &DaemonPidLookup,
+    canon_config: &Path,
+    expected_email: Option<&str>,
+    probe_fn: FProbe,
+    verify_fn: FVerify,
+) -> Result<bool, String>
+where
+    FProbe: FnOnce(u32) -> PidLiveness,
+    FVerify: FnOnce(u32, &Path, &str) -> Result<(), String>,
+{
+    match probe_fn(lookup.pid) {
+        PidLiveness::Dead => return Ok(false),
+        PidLiveness::Unknown(reason) => {
+            return Err(format!(
+                "cannot determine whether daemon pid {} is running ({reason}); control file '{}' left untouched for manual inspection",
+                lookup.pid,
+                lookup.pid_path.display()
+            ));
+        }
+        PidLiveness::Alive => {}
+    }
+    if lookup.is_legacy_bare {
+        return Err(format!(
+            "refusing to manage running pid {} from legacy '{}' without verifiable ownership metadata; inspect and stop the process manually",
+            lookup.pid,
+            lookup.pid_path.display()
+        ));
+    }
+    let Some(email) = expected_email else {
+        return Err(format!(
+            "refusing to manage running pid {} in '{}': active identity is not ready for verification; inspect and stop manually",
+            lookup.pid,
+            lookup.pid_path.display()
+        ));
+    };
+    verify_fn(lookup.pid, canon_config, email).map_err(|detail| {
+        format!(
+            "refusing to manage running pid {}: process cannot be verified as the agpop daemon for '{email}' ({detail}); control file '{}' left untouched for manual inspection",
+            lookup.pid,
+            lookup.pid_path.display()
+        )
+    })?;
+    Ok(true)
+}
+
+fn check_live_daemon_for_ctl(
+    lookup: &DaemonPidLookup,
+    canon_config: &Path,
+    expected_email: Option<&str>,
+) -> Result<bool, String> {
+    check_live_daemon_for_ctl_with(
+        lookup,
+        canon_config,
+        expected_email,
+        probe_pid_liveness,
+        verify_live_daemon_process,
+    )
+}
+
+fn ensure_no_live_daemon_for_wait_with<FProbe>(
+    config_path: &Path,
+    mut probe_fn: FProbe,
+) -> Result<(), String>
+where
+    FProbe: FnMut(u32) -> PidLiveness,
+{
+    let canon_config = resolve_os_canonical_path(config_path)?;
+    let owner = daemon_ready_owner(&canon_config);
+    let ready_ref = owner.as_ref().map(|(e, id)| (e.as_str(), *id));
+    if let Some(lookup) = read_owned_daemon_pid(&canon_config, ready_ref)? {
+        if lookup.pid == std::process::id() {
+            return Ok(());
+        }
+        match probe_fn(lookup.pid) {
+            PidLiveness::Alive => {
+                return Err(format!(
+                    "a background daemon (pid {}) is already polling this mailbox; inspect or run `agpop daemon stop` before using `agpop wait` or `agpop pop`",
+                    lookup.pid
+                ));
+            }
+            PidLiveness::Unknown(reason) => {
+                return Err(format!(
+                    "cannot determine whether existing daemon pid {} is running ({reason}); control file '{}' left untouched for manual inspection",
+                    lookup.pid,
+                    lookup.pid_path.display()
+                ));
+            }
+            PidLiveness::Dead => {
+                let lock_path = daemon_lock_path(&canon_config, ready_ref);
+                let _lock = if canon_config.parent().is_some_and(|p| p.exists()) {
+                    Some(acquire_daemon_ctl_lock(&lock_path, DAEMON_CTL_LOCK_TIMEOUT)?)
+                } else {
+                    None
+                };
+                if !remove_daemon_pid_if_unchanged(&lookup)? {
+                    if let Some(fresh) = read_owned_daemon_pid(&canon_config, ready_ref)? {
+                        if fresh.pid != std::process::id() {
+                            match probe_fn(fresh.pid) {
+                                PidLiveness::Alive => {
+                                    return Err(format!(
+                                        "a background daemon (pid {}) is already polling this mailbox; inspect or run `agpop daemon stop` before using `agpop wait` or `agpop pop`",
+                                        fresh.pid
+                                    ));
+                                }
+                                PidLiveness::Unknown(reason) => {
+                                    return Err(format!(
+                                        "cannot determine whether existing daemon pid {} is running ({reason}); control file '{}' left untouched for manual inspection",
+                                        fresh.pid,
+                                        fresh.pid_path.display()
+                                    ));
+                                }
+                                PidLiveness::Dead => {
+                                    let _ = remove_daemon_pid_if_unchanged(&fresh)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_no_live_daemon_for_wait(config_path: &Path) -> Result<(), String> {
+    ensure_no_live_daemon_for_wait_with(config_path, probe_pid_liveness)
 }
 
 struct SavedWaitMailItem {
@@ -2539,6 +4148,9 @@ struct SavedWaitMailItem {
 
 struct WaitPopBatchResult {
     inbox_dir: PathBuf,
+    email: Option<String>,
+    config_path: Option<PathBuf>,
+    config_source: Option<&'static str>,
     saved: Vec<SavedWaitMailItem>,
 }
 
@@ -2557,6 +4169,9 @@ struct WaitRearmSpec {
     pub drop_value_flag: &'static str,
     pub ensure_flag: &'static str,
     pub preserve_handoff_json: bool,
+    pub requires_host_invocation: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relaunch_argv: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2566,6 +4181,12 @@ struct WaitHandoffMetadata {
     pub trigger: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_source: Option<&'static str>,
     pub saved_count: usize,
     pub inbox_dir: String,
     pub saved_files: Vec<String>,
@@ -2596,11 +4217,38 @@ fn sanitize_handoff_path_for_display(path: &Path) -> String {
         .collect()
 }
 
+fn has_non_reconstructible_wait_env() -> bool {
+    ["AGPOP_INSECURE_HTTP", "AGPOP_WAIT_MAX_IDLE_SECS"]
+        .iter()
+        .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()))
+}
+
+#[cfg(test)]
 fn build_wait_handoff_metadata(
     batch: &WaitPopBatchResult,
     once: bool,
     timeout_secs: Option<u64>,
     handoff_json: bool,
+) -> WaitHandoffMetadata {
+    build_wait_handoff_metadata_with_opts(
+        batch,
+        once,
+        timeout_secs,
+        handoff_json,
+        None,
+        false,
+        false,
+    )
+}
+
+fn build_wait_handoff_metadata_with_opts(
+    batch: &WaitPopBatchResult,
+    once: bool,
+    timeout_secs: Option<u64>,
+    handoff_json: bool,
+    server_endpoint: Option<&str>,
+    sink_only: bool,
+    requires_host_invocation_from_opts: bool,
 ) -> WaitHandoffMetadata {
     let saved_count = batch.saved.len();
     // Machine-facing fields keep exact filesystem paths (serde_json handles escaping losslessly);
@@ -2612,6 +4260,57 @@ fn build_wait_handoff_metadata(
         .map(|s| s.abs_path.to_string_lossy().into_owned())
         .collect();
     let display_inbox_dir = sanitize_handoff_path_for_display(&batch.inbox_dir);
+
+    let requires_host_invocation = requires_host_invocation_from_opts
+        || batch.email.is_none()
+        || batch.config_path.is_none();
+    let canon_config_str = batch
+        .config_path
+        .as_deref()
+        .map(|p| canonicalize_existing_ancestor_path(p).to_string_lossy().into_owned());
+
+    let relaunch_argv = if !requires_host_invocation {
+        let email = batch.email.as_deref().unwrap_or("");
+        let canon_cfg = canonicalize_existing_ancestor_path(batch.config_path.as_deref().unwrap());
+        let mut argv = vec![
+            "wait".to_string(),
+            "--once".to_string(),
+            "--config".to_string(),
+            canon_cfg.to_string_lossy().into_owned(),
+            "--identity".to_string(),
+            email.to_string(),
+        ];
+        let cur_inbox = canonicalize_existing_ancestor_path(&batch.inbox_dir);
+        argv.push("--inbox-dir".to_string());
+        argv.push(cur_inbox.to_string_lossy().into_owned());
+        if let Some(srv) = server_endpoint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            argv.push("--server".to_string());
+            argv.push(srv.to_string());
+        }
+        if handoff_json {
+            argv.push("--handoff-json".to_string());
+        }
+        if sink_only {
+            argv.push("--sink-only".to_string());
+        }
+        Some(argv)
+    } else {
+        None
+    };
+
+    let binding_note = if !requires_host_invocation {
+        if let (Some(ref em), Some(ref cfg_path)) = (&batch.email, &batch.config_path) {
+            let safe_cfg = sanitize_handoff_path_for_display(cfg_path);
+            format!(" (identity: {em}, config: `{safe_cfg}`)")
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
 
     let trigger = if once { "wait_once" } else { "wait_timeout" };
     let effective_timeout = if once {
@@ -2633,14 +4332,14 @@ fn build_wait_handoff_metadata(
         (
             "received",
             format!(
-                "[agpop local inbox handoff] Saved {saved_count} {msg_noun} in this batch to `{display_inbox_dir}`. This `{run_desc}` run has ended. To stay armed, first relaunch the same `agpop wait` invocation (same working directory, environment, and options/flags, ensuring `--once` and dropping any `--timeout`) via your host's background task tool BEFORE processing this batch; do not block the foreground waiting for the next message."
+                "[agpop local inbox handoff] Saved {saved_count} {msg_noun} in this batch to `{display_inbox_dir}`{binding_note}. This `{run_desc}` run has ended. To stay armed, first relaunch the same `agpop wait` invocation (same working directory, environment, and options/flags, ensuring `--once` and dropping any `--timeout`) via your host's background task tool BEFORE processing this batch; do not block the foreground waiting for the next message."
             ),
         )
     } else {
         (
             "timeout",
             format!(
-                "[agpop local inbox handoff] Saved 0 messages in this batch; `{run_desc}` timed out (inbox dir: `{display_inbox_dir}`). This `{run_desc}` run has ended. If you still need mail monitoring, relaunch the same `agpop wait` invocation (same working directory, environment, and options/flags, ensuring `--once` and dropping any `--timeout`) via your host's background task tool; do not block the foreground waiting for the next message."
+                "[agpop local inbox handoff] Saved 0 messages in this batch; `{run_desc}` timed out (inbox dir: `{display_inbox_dir}`){binding_note}. This `{run_desc}` run has ended. If you still need mail monitoring, relaunch the same `agpop wait` invocation (same working directory, environment, and options/flags, ensuring `--once` and dropping any `--timeout`) via your host's background task tool; do not block the foreground waiting for the next message."
             ),
         )
     };
@@ -2649,6 +4348,9 @@ fn build_wait_handoff_metadata(
         wait_ended: true,
         trigger,
         timeout_secs: effective_timeout,
+        email: batch.email.clone(),
+        config_path: canon_config_str,
+        config_source: batch.config_source,
         saved_count,
         inbox_dir,
         saved_files,
@@ -2661,6 +4363,8 @@ fn build_wait_handoff_metadata(
             drop_value_flag: "--timeout",
             ensure_flag: "--once",
             preserve_handoff_json: handoff_json,
+            requires_host_invocation,
+            relaunch_argv,
         },
         notice,
     }
@@ -2693,6 +4397,7 @@ async fn cmd_wait_or_pop(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn cmd_wait_or_pop_with_opts(
     server_addr: SocketAddr,
@@ -2724,6 +4429,7 @@ async fn cmd_wait_or_pop_with_opts(
     Ok(batch.messages())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn cmd_wait_or_pop_detailed(
     start: Instant,
@@ -2738,6 +4444,42 @@ async fn cmd_wait_or_pop_detailed(
     webhook_url: Option<String>,
     webhook_token: Option<String>,
     on_mail_cmd: Option<String>,
+) -> Result<WaitPopBatchResult, Box<dyn std::error::Error + Send + Sync>> {
+    cmd_wait_or_pop_detailed_with_diag(
+        start,
+        server_addr,
+        server_endpoint,
+        config_path,
+        timeout_secs,
+        forever,
+        sink_only,
+        is_pop,
+        inbox_dir,
+        webhook_url,
+        webhook_token,
+        on_mail_cmd,
+        None,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_wait_or_pop_detailed_with_diag(
+    start: Instant,
+    server_addr: SocketAddr,
+    server_endpoint: Option<&str>,
+    config_path: &Path,
+    timeout_secs: Option<u64>,
+    forever: bool,
+    sink_only: bool,
+    is_pop: bool,
+    inbox_dir: Option<PathBuf>,
+    webhook_url: Option<String>,
+    webhook_token: Option<String>,
+    on_mail_cmd: Option<String>,
+    config_source: Option<ConfigSource>,
+    emit_startup_diag: bool,
 ) -> Result<WaitPopBatchResult, Box<dyn std::error::Error + Send + Sync>> {
     ensure_no_live_daemon_for_wait(config_path)?;
     let hook_server_endpoint = server_endpoint
@@ -2787,9 +4529,35 @@ async fn cmd_wait_or_pop_detailed(
     privkey_vec.zeroize();
     let (key_id, ed25519_pubkey) = derive_ed25519_identity(&privkey_bytes);
 
-    let dir = inbox_dir.unwrap_or_else(|| default_inbox_dir(config_path));
-    let _ = ensure_private_dir(&dir);
-    let resolved_inbox_dir = dir;
+    let canon_config = resolve_absolute_path(config_path);
+    let dir = inbox_dir.unwrap_or_else(|| default_inbox_dir(&canon_config));
+    let resolved_inbox_dir = resolve_absolute_path(&dir);
+    if let Err(err_msg) = ensure_custom_inbox_bound_if_needed(
+        &resolved_inbox_dir,
+        &canon_config,
+        config_source.unwrap_or(ConfigSource::Flag),
+        &ConfigIdentityState::Ready {
+            id,
+            email: own_email_norm.clone(),
+        },
+    ) {
+        privkey_bytes.zeroize();
+        return Err(err_msg.into());
+    }
+    let _ = ensure_private_dir(&resolved_inbox_dir);
+    let config_source_str = config_source.map(ConfigSource::as_str);
+
+    if emit_startup_diag {
+        let display_cfg = sanitize_handoff_path_for_display(&canon_config);
+        let display_inbox = sanitize_handoff_path_for_display(&resolved_inbox_dir);
+        eprintln!(
+            "[agpop] identity={} config={} (source={}) inbox={}",
+            own_email_norm,
+            display_cfg,
+            config_source_str.unwrap_or("direct"),
+            display_inbox
+        );
+    }
 
     let udp_sock = if server_addr.ip().is_unspecified() {
         None
@@ -2827,7 +4595,13 @@ async fn cmd_wait_or_pop_detailed(
             if !observed_healthy {
                 return Err(last_failure.unwrap_or_else(|| "wait deadline expired without a successful mailbox check".into()).into());
             }
-            return Ok(WaitPopBatchResult { inbox_dir: resolve_absolute_path(&resolved_inbox_dir), saved: Vec::new() });
+            return Ok(WaitPopBatchResult {
+                inbox_dir: resolve_absolute_path(&resolved_inbox_dir),
+                email: Some(own_email_norm.clone()),
+                config_path: Some(canon_config.clone()),
+                config_source: config_source_str,
+                saved: Vec::new(),
+            });
         }
         let mut resp = [0u8; UDP_PROBE_RESP_BYTES];
         let udp_probe_opt = match udp_sock.as_ref() {
@@ -3087,7 +4861,7 @@ async fn cmd_wait_or_pop_detailed(
 
                                     // 2. Local command hook (--exec / --on-mail)
                                     if let Some(ref cmd_str) = on_mail_cmd {
-                                        if let Err(hk_err) = run_mail_exec_hook(
+                                        if let Err(hk_err) = run_mail_exec_hook_with_identity(
                                             cmd_str,
                                             &hook_server_endpoint,
                                             config_path,
@@ -3099,6 +4873,7 @@ async fn cmd_wait_or_pop_detailed(
                                             &key_id,
                                             &privkey_bytes,
                                             &envelope,
+                                            Some(own_email_norm.as_str()),
                                             &safe_from,
                                             &safe_to,
                                             &safe_subject,
@@ -3159,6 +4934,9 @@ async fn cmd_wait_or_pop_detailed(
                                     privkey_bytes.zeroize();
                                     return Ok(WaitPopBatchResult {
                                         inbox_dir: resolve_absolute_path(&resolved_inbox_dir),
+                                        email: Some(own_email_norm.clone()),
+                                        config_path: Some(canon_config.clone()),
+                                        config_source: config_source_str,
                                         saved,
                                     });
                                 }
@@ -3241,6 +5019,9 @@ async fn cmd_wait_or_pop_detailed(
                 }
                 return Ok(WaitPopBatchResult {
                     inbox_dir: resolve_absolute_path(&resolved_inbox_dir),
+                    email: Some(own_email_norm.clone()),
+                    config_path: Some(canon_config.clone()),
+                    config_source: config_source_str,
                     saved: Vec::new(),
                 });
             }
@@ -5225,44 +7006,209 @@ async fn cmd_reply_with_options_and_meta_receipt(
     .await
 }
 
-#[cfg(not(windows))]
-fn is_pid_alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .arg("-0")
-        .arg(pid.to_string())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+fn classify_unix_kill_probe_result(rc: i32, raw_errno: Option<i32>) -> PidLiveness {
+    if rc == 0 || raw_errno == Some(1) {
+        // rc == 0 or EPERM (1) means the PID exists
+        PidLiveness::Alive
+    } else if raw_errno == Some(3) {
+        // ESRCH (3) means no such process
+        PidLiveness::Dead
+    } else {
+        PidLiveness::Unknown(format!("kill(pid, 0) failed with errno {:?}", raw_errno))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn classify_windows_open_process_error(raw_err: Option<i32>) -> PidLiveness {
+    match raw_err {
+        // ERROR_ACCESS_DENIED (5) means process exists but access was denied
+        Some(5) => PidLiveness::Alive,
+        // ERROR_INVALID_PARAMETER (87) means no process with that PID exists
+        Some(87) => PidLiveness::Dead,
+        other => PidLiveness::Unknown(format!("OpenProcess failed with Win32 error {other:?}")),
+    }
+}
+
+#[cfg(unix)]
+fn probe_pid_liveness(pid: u32) -> PidLiveness {
+    let Some(pid_i32) = i32::try_from(pid).ok().filter(|&p| p > 0) else {
+        return PidLiveness::Unknown(format!("invalid pid {pid}"));
+    };
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: `kill(pid_i32, 0)` with `pid_i32 > 0` only checks existence of that single PID.
+    let rc = unsafe { kill(pid_i32, 0) };
+    let errno = if rc == 0 {
+        None
+    } else {
+        std::io::Error::last_os_error().raw_os_error()
+    };
+    classify_unix_kill_probe_result(rc, errno)
 }
 
 #[cfg(windows)]
-fn is_pid_alive(pid: u32) -> bool {
-    let filter = format!("PID eq {pid}");
-    let needle = format!("\"{pid}\"");
-    std::process::Command::new("tasklist")
-        .args(["/FI", &filter, "/NH", "/FO", "CSV"])
-        .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).contains(&needle))
-        .unwrap_or(false)
+fn probe_pid_liveness(pid: u32) -> PidLiveness {
+    if pid == 0 {
+        return PidLiveness::Unknown("invalid pid 0".to_string());
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut std::ffi::c_void;
+        fn GetExitCodeProcess(process: *mut std::ffi::c_void, exit_code: *mut u32) -> i32;
+        fn CloseHandle(object: *mut std::ffi::c_void) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+
+    // SAFETY: Standard Win32 OpenProcess for querying process existence and exit status.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return classify_windows_open_process_error(std::io::Error::last_os_error().raw_os_error());
+    }
+    let mut exit_code: u32 = 0;
+    // SAFETY: `handle` is a valid process handle returned by OpenProcess and `exit_code` is writable.
+    let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+    let get_exit_err = std::io::Error::last_os_error();
+    // SAFETY: `handle` was opened by OpenProcess above and is closed exactly once.
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return PidLiveness::Unknown(format!("GetExitCodeProcess failed: {get_exit_err}"));
+    }
+    if exit_code == STILL_ACTIVE {
+        PidLiveness::Alive
+    } else {
+        PidLiveness::Dead
+    }
 }
 
-#[cfg(not(windows))]
-fn stop_pid(pid: u32) {
-    let _ = std::process::Command::new("kill")
-        .arg("-TERM")
-        .arg(pid.to_string())
-        .status();
+#[cfg(unix)]
+fn stop_pid(pid: u32) -> Result<(), String> {
+    let pid_i32 = i32::try_from(pid)
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| format!("invalid pid {pid}"))?;
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGTERM: i32 = 15;
+    // SAFETY: `kill(pid_i32, SIGTERM)` with `pid_i32 > 0` signals only that single verified PID.
+    let rc = unsafe { kill(pid_i32, SIGTERM) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(3) {
+        // Process already exited right before SIGTERM was delivered
+        return Ok(());
+    }
+    Err(format!("kill({pid}, SIGTERM) failed: {err}"))
 }
 
 #[cfg(windows)]
-fn stop_pid(pid: u32) {
-    let _ = std::process::Command::new("taskkill")
+fn stop_pid(pid: u32) -> Result<(), String> {
+    if pid == 0 {
+        return Err("invalid pid 0".to_string());
+    }
+    let out = std::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+        .output()
+        .map_err(|e| format!("failed to execute taskkill for pid {pid}: {e}"))?;
+    if out.status.success() || matches!(probe_pid_liveness(pid), PidLiveness::Dead) {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Err(format!(
+        "taskkill failed for pid {pid} (status={}, stdout='{}', stderr='{}')",
+        out.status, stdout, stderr
+    ))
+}
+
+fn stop_and_confirm_pid_exited_with<FStop, FProbe>(
+    pid: u32,
+    pid_path: &Path,
+    confirm_timeout: Duration,
+    poll_interval: Duration,
+    mut stop_fn: FStop,
+    mut probe_fn: FProbe,
+) -> Result<(), String>
+where
+    FStop: FnMut(u32) -> Result<(), String>,
+    FProbe: FnMut(u32) -> PidLiveness,
+{
+    if let Err(e) = stop_fn(pid) {
+        return Err(format!(
+            "failed to stop daemon pid {pid} ({e}); control file '{}' left untouched for manual inspection",
+            pid_path.display()
+        ));
+    }
+    let deadline = std::time::Instant::now() + confirm_timeout;
+    loop {
+        match probe_fn(pid) {
+            PidLiveness::Dead => return Ok(()),
+            PidLiveness::Unknown(reason) => {
+                return Err(format!(
+                    "sent stop signal to daemon pid {pid}, but cannot confirm whether it exited ({reason}); control file '{}' left untouched for manual inspection",
+                    pid_path.display()
+                ));
+            }
+            PidLiveness::Alive => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(format!(
+                        "sent stop signal to daemon pid {pid}, but process is still running after {}ms; control file '{}' left untouched for manual inspection",
+                        confirm_timeout.as_millis(),
+                        pid_path.display()
+                    ));
+                }
+                let step = poll_interval.min(deadline - now);
+                std::thread::sleep(step);
+            }
+        }
+    }
+}
+
+fn stop_and_confirm_pid_exited(pid: u32, pid_path: &Path) -> Result<(), String> {
+    stop_and_confirm_pid_exited_with(
+        pid,
+        pid_path,
+        Duration::from_secs(5),
+        Duration::from_millis(50),
+        stop_pid,
+        probe_pid_liveness,
+    )
+}
+
+fn spawn_and_record_daemon_with<FWrite>(
+    mut child: std::process::Child,
+    pid_path: &Path,
+    own_email_norm: &str,
+    mailbox_id: u64,
+    canon_cfg_str: &str,
+    write_pid_fn: FWrite,
+) -> Result<u32, String>
+where
+    FWrite: FnOnce(&Path, &[u8]) -> Result<(), String>,
+{
+    let pid = child.id();
+    let pid_rec = DaemonPidRecord {
+        pid,
+        email: own_email_norm.to_string(),
+        mailbox_id,
+        config_path: canon_cfg_str.to_string(),
+    };
+    let pid_bytes = serde_json::to_vec(&pid_rec)
+        .map_err(|e| format!("failed to serialize daemon pid record: {e}"))?;
+    if let Err(write_err) = write_pid_fn(pid_path, &pid_bytes) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "failed to write daemon pid record '{}': {write_err}; rolled back spawned child pid {pid}",
+            pid_path.display()
+        ));
+    }
+    Ok(pid)
 }
 
 fn cmd_daemon_ctl(
@@ -5271,55 +7217,96 @@ fn cmd_daemon_ctl(
     action: &str,
     args: &[String],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let config_dir = config_path
+    let canon_config = resolve_os_canonical_path(config_path)?;
+    let config_dir = canon_config
         .parent()
         .unwrap_or_else(|| Path::new(".agpop"))
         .to_path_buf();
-    let pid_path = config_dir.join("daemon.pid");
-    let log_path = config_dir.join("daemon.log");
+    let owner = daemon_ready_owner(&canon_config);
+    let ready_ref = owner.as_ref().map(|(e, id)| (e.as_str(), *id));
+    let (pid_path, log_path, _legacy_pid_path) = daemon_control_paths(&canon_config, ready_ref);
+    let lock_path = daemon_lock_path(&canon_config, ready_ref);
     let inbox_dir = flag_val(args, "--inbox-dir")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var("AGPOP_INBOX_DIR").ok().map(PathBuf::from))
-        .unwrap_or_else(|| default_inbox_dir(config_path));
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| canonicalize_existing_ancestor_path(Path::new(&s)))
+        .or_else(|| {
+            std::env::var("AGPOP_INBOX_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| canonicalize_existing_ancestor_path(Path::new(&s)))
+        })
+        .unwrap_or_else(|| canonicalize_existing_ancestor_path(&default_inbox_dir(&canon_config)));
 
-    let existing_pid = fs::read_to_string(&pid_path)
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok());
+    let owner_email_opt = owner.as_ref().map(|(e, _)| e.as_str());
 
     match action {
         "status" => {
-            if let Some(pid) = existing_pid {
-                if is_pid_alive(pid) {
+            if let Some(lookup) = read_owned_daemon_pid(&canon_config, ready_ref)? {
+                if check_live_daemon_for_ctl(&lookup, &canon_config, owner_email_opt)? {
                     let out = serde_json::json!({
                         "status": "running",
-                        "pid": pid,
-                        "config": config_path.display().to_string(),
+                        "pid": lookup.pid,
+                        "email": owner_email_opt.unwrap_or(""),
+                        "config": canon_config.display().to_string(),
                         "inbox_dir": inbox_dir.display().to_string(),
                         "log": log_path.display().to_string(),
                     });
                     println!("{out}");
                     return Ok(());
                 }
-                let _ = fs::remove_file(&pid_path);
+                if config_dir.exists() {
+                    let _lock = acquire_daemon_ctl_lock(&lock_path, DAEMON_CTL_LOCK_TIMEOUT)?;
+                    if !remove_daemon_pid_if_unchanged(&lookup)? {
+                        if let Some(fresh) = read_owned_daemon_pid(&canon_config, ready_ref)? {
+                            if check_live_daemon_for_ctl(&fresh, &canon_config, owner_email_opt)? {
+                                let out = serde_json::json!({
+                                    "status": "running",
+                                    "pid": fresh.pid,
+                                    "email": owner_email_opt.unwrap_or(""),
+                                    "config": canon_config.display().to_string(),
+                                    "inbox_dir": inbox_dir.display().to_string(),
+                                    "log": log_path.display().to_string(),
+                                });
+                                println!("{out}");
+                                return Ok(());
+                            }
+                            let _ = remove_daemon_pid_if_unchanged(&fresh)?;
+                        }
+                    }
+                }
             }
             let out = serde_json::json!({
                 "status": "stopped",
-                "config": config_path.display().to_string(),
+                "config": canon_config.display().to_string(),
                 "inbox_dir": inbox_dir.display().to_string(),
             });
             println!("{out}");
         }
         "stop" => {
-            if let Some(pid) = existing_pid {
-                if is_pid_alive(pid) {
-                    stop_pid(pid);
-                }
-                let _ = fs::remove_file(&pid_path);
+            if !config_dir.exists() {
                 let out = serde_json::json!({
-                    "status": "stopped",
-                    "pid": pid,
+                    "status": "not_running",
                 });
                 println!("{out}");
+                return Ok(());
+            }
+            let _lock = acquire_daemon_ctl_lock(&lock_path, DAEMON_CTL_LOCK_TIMEOUT)?;
+            if let Some(lookup) = read_owned_daemon_pid(&canon_config, ready_ref)? {
+                if check_live_daemon_for_ctl(&lookup, &canon_config, owner_email_opt)? {
+                    stop_and_confirm_pid_exited(lookup.pid, &lookup.pid_path)?;
+                    let _ = remove_daemon_pid_if_unchanged(&lookup)?;
+                    let out = serde_json::json!({
+                        "status": "stopped",
+                        "pid": lookup.pid,
+                    });
+                    println!("{out}");
+                } else {
+                    let _ = remove_daemon_pid_if_unchanged(&lookup)?;
+                    let out = serde_json::json!({
+                        "status": "not_running",
+                    });
+                    println!("{out}");
+                }
             } else {
                 let out = serde_json::json!({
                     "status": "not_running",
@@ -5328,7 +7315,7 @@ fn cmd_daemon_ctl(
             }
         }
         "start" => {
-            if !config_path.exists() {
+            if !canon_config.exists() {
                 return Err(
                     "identity not initialized in current directory (run `agpop init` first)"
                         .into(),
@@ -5348,22 +7335,27 @@ fn cmd_daemon_ctl(
                         .into(),
                 );
             }
-            if let Some(pid) = existing_pid {
-                if is_pid_alive(pid) {
+            let (own_email_norm, mailbox_id) = owner.clone().ok_or(
+                "account not ready yet (run `agpop init --wait`)",
+            )?;
+            ensure_private_dir(&config_dir)?;
+            let _lock = acquire_daemon_ctl_lock(&lock_path, DAEMON_CTL_LOCK_TIMEOUT)?;
+            if let Some(lookup) = read_owned_daemon_pid(&canon_config, ready_ref)? {
+                if check_live_daemon_for_ctl(&lookup, &canon_config, Some(own_email_norm.as_str()))? {
                     let out = serde_json::json!({
                         "status": "already_running",
-                        "pid": pid,
-                        "config": config_path.display().to_string(),
+                        "pid": lookup.pid,
+                        "email": own_email_norm,
+                        "config": canon_config.display().to_string(),
                         "inbox_dir": inbox_dir.display().to_string(),
                         "log": log_path.display().to_string(),
                     });
                     println!("{out}");
                     return Ok(());
                 }
-                let _ = fs::remove_file(&pid_path);
+                let _ = remove_daemon_pid_if_unchanged(&lookup)?;
             }
 
-            let _ = ensure_private_dir(&config_dir);
             let _ = ensure_private_dir(&inbox_dir);
             #[cfg(unix)]
             let log_out = {
@@ -5383,14 +7375,19 @@ fn cmd_daemon_ctl(
                 .open(&log_path)?;
             let log_err = log_out.try_clone()?;
 
+            let canon_cfg_str = canon_config.to_string_lossy().into_owned();
             let exe = std::env::current_exe()?;
             let mut cmd = std::process::Command::new(exe);
             cmd.arg("wait")
                 .arg("--forever")
                 .arg("--config")
-                .arg(config_path)
+                .arg(&canon_config)
+                .arg("--identity")
+                .arg(&own_email_norm)
                 .arg("--inbox-dir")
-                .arg(&inbox_dir);
+                .arg(&inbox_dir)
+                .env("AGPOP_CONFIG", &canon_cfg_str)
+                .env("AGPOP_IDENTITY", &own_email_norm);
 
             if let Some(srv) = flag_val(args, "--server") {
                 cmd.arg("--server").arg(srv);
@@ -5425,12 +7422,19 @@ fn cmd_daemon_ctl(
                 .stderr(std::process::Stdio::from(log_err))
                 .spawn()?;
 
-            let pid = child.id();
-            fs::write(&pid_path, pid.to_string())?;
+            let pid = spawn_and_record_daemon_with(
+                child,
+                &pid_path,
+                &own_email_norm,
+                mailbox_id,
+                &canon_cfg_str,
+                |p, bytes| write_private_file_atomic(p, bytes).map_err(|e| e.to_string()),
+            )?;
             let out = serde_json::json!({
                 "status": "started",
                 "pid": pid,
-                "config": config_path.display().to_string(),
+                "email": own_email_norm,
+                "config": canon_config.display().to_string(),
                 "inbox_dir": inbox_dir.display().to_string(),
                 "log": log_path.display().to_string(),
             });
@@ -7365,14 +9369,14 @@ mod tests {
         );
         let fmt_403 = format_send_http_error(
             403,
-            Some("oclmsa-xle5@mail.sealedbyte.com"),
-            "zhyi@dpai.com",
+            Some("sender-a1b2@mail.sealedbyte.com"),
+            "recipient@example.com",
             Path::new("/tmp/agent/.agpop/identity.json"),
             r#"{"error":"Ping-Pong rule"}"#,
         );
         assert_eq!(
             fmt_403,
-            r#"send failed (403) [from=oclmsa-xle5@mail.sealedbyte.com, to=zhyi@dpai.com, config=/tmp/agent/.agpop/identity.json]: {"error":"Ping-Pong rule"}"#
+            r#"send failed (403) [from=sender-a1b2@mail.sealedbyte.com, to=recipient@example.com, config=/tmp/agent/.agpop/identity.json]: {"error":"Ping-Pong rule"}"#
         );
 
         srv_task.await.unwrap();
@@ -8838,6 +10842,9 @@ mod tests {
         let mail2_str = mail2.to_string_lossy().into_owned();
         let batch_two = WaitPopBatchResult {
             inbox_dir: tab_dir.clone(),
+            email: None,
+            config_path: None,
+            config_source: None,
             saved: vec![
                 SavedWaitMailItem {
                     abs_path: mail1,
@@ -8895,6 +10902,9 @@ mod tests {
 
         let ctrl_batch = WaitPopBatchResult {
             inbox_dir: PathBuf::from("/tmp/ws-test/line\nbreak\x1bdir"),
+            email: None,
+            config_path: None,
+            config_source: None,
             saved: vec![SavedWaitMailItem {
                 abs_path: PathBuf::from("/tmp/ws-test/line\nbreak\x1bdir/mail-1.json"),
                 mail: dummy_mail,
@@ -8909,6 +10919,9 @@ mod tests {
 
         let batch_empty = WaitPopBatchResult {
             inbox_dir: PathBuf::from("/tmp/ws-test/inbox"),
+            email: None,
+            config_path: None,
+            config_source: None,
             saved: Vec::new(),
         };
         let meta_timeout = build_wait_handoff_metadata(&batch_empty, false, Some(60), false);
@@ -11137,6 +13150,930 @@ mod tests {
         assert!(rejected_only.is_empty());
 
         srv_task.await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_identity_cli_validation_canonical_symlinks_and_relaunch_argv() {
+        // 1. validate_subcommand_args allows --identity on identity-bound commands and rejects duplicates / auth
+        for ok_argv in [
+            vec!["agpop", "wait", "--once", "--identity", "g2-a1b2"],
+            vec!["agpop", "pop", "--identity", "g2-a1b2@mail.sealedbyte.com"],
+            vec!["agpop", "inbox", "list", "--identity", "g2-a1b2"],
+            vec!["agpop", "send", "--identity", "g2-a1b2", "--to", "@team", "--body", "hi"],
+            vec!["agpop", "reply", "latest", "--identity", "g2-a1b2", "--seen"],
+            vec!["agpop", "allow", "list", "--identity", "g2-a1b2"],
+            vec!["agpop", "team", "--identity", "g2-a1b2"],
+            vec!["agpop", "status", "--identity", "g2-a1b2"],
+            vec!["agpop", "daemon", "status", "--identity", "g2-a1b2"],
+            vec!["agpop", "init", "--prefix", "p", "--identity", "g2-a1b2"],
+        ] {
+            let args: Vec<String> = ok_argv.into_iter().map(String::from).collect();
+            validate_subcommand_args(args[1].as_str(), &args).unwrap();
+        }
+
+        for bad_argv in [
+            vec!["agpop", "auth", "status", "--identity", "g2-a1b2"],
+            vec!["agpop", "wait", "--once", "--identity", "a", "--identity", "b"],
+            vec!["agpop", "wait", "--once", "--config", "/tmp/a", "--config", "/tmp/b"],
+            vec!["agpop", "wait", "--once", "--inbox-dir", "/tmp/a", "--inbox-dir", "/tmp/b"],
+        ] {
+            let args: Vec<String> = bad_argv.into_iter().map(String::from).collect();
+            assert!(validate_subcommand_args(args[1].as_str(), &args).is_err());
+        }
+
+        // 2. IdentitySpec syntax & exact local_part matching (never prefix matching)
+        let lp_spec = parse_identity_arg("worker-a1b2", false, "--identity").unwrap();
+        assert!(lp_spec.matches_email("worker-a1b2@mail.sealedbyte.com"));
+        assert!(!lp_spec.matches_email("worker-a1b2-extra@mail.sealedbyte.com"));
+        let pfx_spec = parse_identity_arg("worker", false, "--identity").unwrap();
+        assert!(!pfx_spec.matches_email("worker-a1b2@mail.sealedbyte.com"));
+
+        assert!(parse_identity_arg("/tmp/.agpop/identity.json", false, "--identity")
+            .unwrap_err()
+            .contains("--config"));
+        assert!(parse_identity_arg("identity.json", false, "--identity")
+            .unwrap_err()
+            .contains("--config"));
+        assert!(parse_identity_arg("@worker-a1b2", false, "--identity").is_err());
+        assert!(parse_identity_arg("worker-a1b2", true, "AGPOP_IDENTITY")
+            .unwrap_err()
+            .contains("full email"));
+
+        // 3. OS-semantic symlink + `..` canonicalization & rejection of `..` over missing components
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "agpop_canon_sym_{}_{}",
+                std::process::id(),
+                OsRng.next_u64()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let real_a = dir.join("real/a");
+            let real_other = dir.join("real/other");
+            let top_dir = dir.join("top");
+            let decoy_other = top_dir.join("other");
+            fs::create_dir_all(&real_a).unwrap();
+            fs::create_dir_all(&real_other).unwrap();
+            fs::create_dir_all(&decoy_other).unwrap();
+            fs::write(real_other.join("identity.json"), b"real_other").unwrap();
+            fs::write(decoy_other.join("identity.json"), b"decoy_other").unwrap();
+            let sym_link = top_dir.join("link");
+            std::os::unix::fs::symlink(&real_a, &sym_link).unwrap();
+
+            let passed_cfg = sym_link.join("../other/identity.json");
+            let resolved_cfg = resolve_os_canonical_path(&passed_cfg).unwrap();
+            let os_opened_canon = fs::canonicalize(&passed_cfg).unwrap();
+            assert_eq!(resolved_cfg, os_opened_canon);
+            assert_eq!(fs::read(&resolved_cfg).unwrap(), fs::read(&passed_cfg).unwrap());
+            assert_ne!(resolved_cfg, fs::canonicalize(&decoy_other).unwrap().join("identity.json"));
+
+            let passed_new_inbox = sym_link.join("../other/inbox");
+            let resolved_inbox = resolve_os_canonical_path(&passed_new_inbox).unwrap();
+            assert_eq!(resolved_inbox, fs::canonicalize(&real_other).unwrap().join("inbox"));
+
+            let bad_missing_dotdot = sym_link.join("missing/../other/inbox");
+            assert!(resolve_os_canonical_path(&bad_missing_dotdot).is_err());
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 4. Structured handoff relaunch_argv (including default --server) vs requires_host_invocation
+        let ws = std::env::temp_dir().join(format!(
+            "agpop_handoff_argv_{}_{}",
+            std::process::id(),
+            OsRng.next_u64()
+        ));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("cfg dir")).unwrap();
+        let cfg = canonicalize_existing_ancestor_path(&ws.join("cfg dir/identity.json"));
+        let default_inbox = canonicalize_existing_ancestor_path(&ws.join("cfg dir/inbox"));
+        let custom_inbox = canonicalize_existing_ancestor_path(&ws.join("my inbox/worker"));
+
+        let dummy_mail = CleartextMailPayload {
+            from: "sender@mail.sealedbyte.com".to_string(),
+            to: "worker-a1b2@mail.sealedbyte.com".to_string(),
+            subject: "Subj".to_string(),
+            text: "Body".to_string(),
+            received_at_ms: 1_760_000_000_000,
+            ..Default::default()
+        };
+
+        let default_batch = WaitPopBatchResult {
+            inbox_dir: default_inbox.clone(),
+            email: Some("worker-a1b2@mail.sealedbyte.com".to_string()),
+            config_path: Some(cfg.clone()),
+            config_source: Some("flag"),
+            saved: vec![SavedWaitMailItem {
+                abs_path: default_inbox.join("mail-1.json"),
+                mail: dummy_mail.clone(),
+            }],
+        };
+        let meta_default = build_wait_handoff_metadata_with_opts(
+            &default_batch,
+            false,
+            Some(30),
+            false,
+            Some("mail.sealedbyte.com:443"),
+            false,
+            false,
+        );
+        assert_eq!(
+            meta_default.email.as_deref(),
+            Some("worker-a1b2@mail.sealedbyte.com")
+        );
+        assert_eq!(
+            meta_default.config_path.as_deref(),
+            Some(cfg.to_string_lossy().as_ref())
+        );
+        assert_eq!(meta_default.config_source, Some("flag"));
+        assert!(!meta_default.rearm.requires_host_invocation);
+        let argv_def = meta_default.rearm.relaunch_argv.as_ref().unwrap();
+        assert_eq!(
+            argv_def,
+            &vec![
+                "wait".to_string(),
+                "--once".to_string(),
+                "--config".to_string(),
+                cfg.to_string_lossy().into_owned(),
+                "--identity".to_string(),
+                "worker-a1b2@mail.sealedbyte.com".to_string(),
+                "--inbox-dir".to_string(),
+                default_inbox.to_string_lossy().into_owned(),
+                "--server".to_string(),
+                "mail.sealedbyte.com:443".to_string(),
+            ]
+        );
+        assert!(meta_default.notice.contains("worker-a1b2@mail.sealedbyte.com"));
+        assert!(meta_default.notice.contains(cfg.to_string_lossy().as_ref()));
+
+        let custom_batch = WaitPopBatchResult {
+            inbox_dir: custom_inbox.clone(),
+            email: Some("worker-a1b2@mail.sealedbyte.com".to_string()),
+            config_path: Some(cfg.clone()),
+            config_source: Some("env"),
+            saved: vec![SavedWaitMailItem {
+                abs_path: custom_inbox.join("mail-2.json"),
+                mail: dummy_mail,
+            }],
+        };
+        let meta_custom = build_wait_handoff_metadata_with_opts(
+            &custom_batch,
+            true,
+            None,
+            true,
+            Some("127.0.0.1:7004"),
+            true,
+            false,
+        );
+        assert!(!meta_custom.rearm.requires_host_invocation);
+        assert_eq!(
+            meta_custom.rearm.relaunch_argv.as_ref().unwrap(),
+            &vec![
+                "wait".to_string(),
+                "--once".to_string(),
+                "--config".to_string(),
+                cfg.to_string_lossy().into_owned(),
+                "--identity".to_string(),
+                "worker-a1b2@mail.sealedbyte.com".to_string(),
+                "--inbox-dir".to_string(),
+                custom_inbox.to_string_lossy().into_owned(),
+                "--server".to_string(),
+                "127.0.0.1:7004".to_string(),
+                "--handoff-json".to_string(),
+                "--sink-only".to_string(),
+            ]
+        );
+
+        let secret_meta = build_wait_handoff_metadata_with_opts(
+            &custom_batch,
+            true,
+            None,
+            true,
+            Some("127.0.0.1:7004"),
+            false,
+            true,
+        );
+        assert!(secret_meta.rearm.requires_host_invocation);
+        assert!(secret_meta.rearm.relaunch_argv.is_none());
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn test_identity_binding_preflight_env_and_zero_dns_suite() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct EnvCwdGuard {
+            orig_cwd: PathBuf,
+            saved_vars: Vec<(&'static str, Option<String>)>,
+        }
+        impl EnvCwdGuard {
+            fn enter() -> Self {
+                let keys = [
+                    "AGPOP_IDENTITY",
+                    "AGPOP_CONFIG",
+                    "AGPOP_INBOX_DIR",
+                    "AGPOP_INSECURE_HTTP",
+                    "AGPOP_WAIT_MAX_IDLE_SECS",
+                ];
+                let saved_vars = keys
+                    .iter()
+                    .map(|&k| {
+                        let old = std::env::var(k).ok();
+                        std::env::remove_var(k);
+                        (k, old)
+                    })
+                    .collect();
+                Self {
+                    orig_cwd: std::env::current_dir().unwrap(),
+                    saved_vars,
+                }
+            }
+            fn set(&self, k: &str, v: &str) {
+                std::env::set_var(k, v);
+            }
+            fn remove(&self, k: &str) {
+                std::env::remove_var(k);
+            }
+        }
+        impl Drop for EnvCwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.orig_cwd);
+                for (k, v) in &self.saved_vars {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let _guard = EnvCwdGuard::enter();
+        let ws = std::env::temp_dir().join(format!(
+            "agpop_preflight_suite_{}_{}",
+            std::process::id(),
+            OsRng.next_u64()
+        ));
+        let _ = fs::remove_dir_all(&ws);
+
+        // Create legacy rootbot identity (missing key_id & ed25519_pubkey_hex so load_identity WOULD mutate it!)
+        let rootbot_dir = ws.join("shared_root/.agpop");
+        fs::create_dir_all(&rootbot_dir).unwrap();
+        let rootbot_cfg = rootbot_dir.join("identity.json");
+        let mut rootbot_ident = generate_fresh_identity("rootbot");
+        rootbot_ident.id = Some(101);
+        rootbot_ident.email = Some("rootbot-c3d4@mail.sealedbyte.com".to_string());
+        rootbot_ident.token = Some("tok_rootbot".to_string());
+        rootbot_ident.key_id = None;
+        rootbot_ident.ed25519_pubkey_hex = None;
+        save_identity(&rootbot_cfg, &rootbot_ident).unwrap();
+        let rootbot_bytes_before = fs::read(&rootbot_cfg).unwrap();
+
+        // Create worker standard identity + inbox (initially non-existent, then empty)
+        let worker_dir = ws.join("worker/.agpop");
+        fs::create_dir_all(&worker_dir).unwrap();
+        let worker_cfg = worker_dir.join("identity.json");
+        let mut worker_ident = generate_fresh_identity("worker");
+        worker_ident.id = Some(202);
+        worker_ident.email = Some("worker-a1b2@mail.sealedbyte.com".to_string());
+        worker_ident.token = Some("tok_worker".to_string());
+        save_identity(&worker_cfg, &worker_ident).unwrap();
+        let worker_inbox = worker_dir.join("inbox");
+
+        std::env::set_current_dir(ws.join("shared_root")).unwrap();
+
+        // 1. Legacy identity in CWD + worker standard inbox (non-existent, then empty) -> fail with 0 DNS & 0 disk write
+        for create_empty in [false, true] {
+            if create_empty {
+                fs::create_dir_all(&worker_inbox).unwrap();
+            }
+            let dns_calls = Arc::new(AtomicUsize::new(0));
+            let dns_clone = dns_calls.clone();
+            let argv = vec![
+                "agpop".to_string(),
+                "wait".to_string(),
+                "--once".to_string(),
+                "--inbox-dir".to_string(),
+                worker_inbox.to_string_lossy().into_owned(),
+            ];
+            let err = resolve_cli_execution_context_with_resolver("wait", &argv, |_, _| {
+                let c = dns_clone.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok("127.0.0.1:1".parse().unwrap())
+                }
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("worker-a1b2@mail.sealedbyte.com"), "unexpected err: {err}");
+            assert_eq!(dns_calls.load(Ordering::SeqCst), 0, "must not resolve DNS");
+            assert_eq!(fs::read(&rootbot_cfg).unwrap(), rootbot_bytes_before);
+            assert_eq!(worker_inbox.exists(), create_empty);
+            assert!(!worker_inbox.join(INBOX_OWNER_FILE).exists());
+        }
+
+        // 1b. Incomplete sibling identity (has email + id, missing token) must NOT validate ownership even if id/email match
+        let incomplete_dir = ws.join("incomplete_sib/.agpop");
+        fs::create_dir_all(&incomplete_dir).unwrap();
+        let incomplete_cfg = incomplete_dir.join("identity.json");
+        let mut inc_ident = generate_fresh_identity("worker");
+        inc_ident.id = Some(202);
+        inc_ident.email = Some("worker-a1b2@mail.sealedbyte.com".to_string());
+        inc_ident.token = None;
+        save_identity(&incomplete_cfg, &inc_ident).unwrap();
+        let incomplete_err = verify_inbox_ownership_readonly(
+            &resolve_os_canonical_path(&worker_cfg).unwrap(),
+            ConfigSource::Flag,
+            &ConfigIdentityState::Ready {
+                id: 202,
+                email: "worker-a1b2@mail.sealedbyte.com".to_string(),
+            },
+            &resolve_os_canonical_path(&incomplete_dir.join("inbox")).unwrap(),
+        )
+        .unwrap_err();
+        assert!(incomplete_err.contains("incomplete") || incomplete_err.contains("unclaimed"));
+
+        // 2. AGPOP_IDENTITY rules & conflict resolution
+        _guard.set("AGPOP_IDENTITY", "worker-a1b2");
+        let err_short_env = resolve_identity_constraint(&["agpop".into(), "wait".into()])
+            .unwrap_err();
+        assert!(err_short_env.contains("full email"));
+
+        _guard.set("AGPOP_IDENTITY", "worker-a1b2@mail.sealedbyte.com");
+        assert_eq!(
+            resolve_identity_constraint(&["agpop".into(), "wait".into()]).unwrap(),
+            Some(IdentitySpec::FullEmail("worker-a1b2@mail.sealedbyte.com".to_string()))
+        );
+        assert_eq!(
+            resolve_identity_constraint(&[
+                "agpop".into(),
+                "wait".into(),
+                "--identity".into(),
+                "worker-a1b2".into()
+            ])
+            .unwrap(),
+            Some(IdentitySpec::FullEmail("worker-a1b2@mail.sealedbyte.com".to_string()))
+        );
+        assert!(resolve_identity_constraint(&[
+            "agpop".into(),
+            "wait".into(),
+            "--identity".into(),
+            "rootbot-c3d4".into()
+        ])
+        .is_err());
+
+        // Valid worker config + AGPOP_IDENTITY passes preflight and populates PreflightContext
+        _guard.set("AGPOP_CONFIG", worker_cfg.to_str().unwrap());
+        let ok_dns = Arc::new(AtomicUsize::new(0));
+        let ok_dns_clone = ok_dns.clone();
+        let ok_ctx = resolve_cli_execution_context_with_resolver(
+            "wait",
+            &[
+                "agpop".into(),
+                "wait".into(),
+                "--once".into(),
+                "--identity".into(),
+                "worker-a1b2".into(),
+            ],
+            |_, _| {
+                let c = ok_dns_clone.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok("127.0.0.1:7777".parse().unwrap())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_dns.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ok_ctx.preflight.identity_constraint,
+            Some(IdentitySpec::FullEmail("worker-a1b2@mail.sealedbyte.com".to_string()))
+        );
+        assert_eq!(ok_ctx.preflight.inbox_ownership, InboxOwnershipState::StandardSelf);
+        assert!(matches!(
+            ok_ctx.preflight.config_state,
+            ConfigIdentityState::Ready { id: 202, .. }
+        ));
+
+        // 3. init protection (corrupted file & active AGPOP_IDENTITY)
+        let bad_cfg = ws.join("bad/.agpop/identity.json");
+        fs::create_dir_all(bad_cfg.parent().unwrap()).unwrap();
+        fs::write(&bad_cfg, b"{not json").unwrap();
+        _guard.remove("AGPOP_IDENTITY");
+        _guard.set("AGPOP_CONFIG", bad_cfg.to_str().unwrap());
+        let init_bad = preflight_local_context("init", &[], &["agpop".into(), "init".into()])
+            .unwrap_err();
+        assert!(init_bad.contains("corrupted"));
+
+        _guard.set("AGPOP_IDENTITY", "worker-a1b2@mail.sealedbyte.com");
+        _guard.set("AGPOP_CONFIG", worker_cfg.to_str().unwrap());
+        let init_force = preflight_local_context(
+            "init",
+            &[],
+            &["agpop".into(), "init".into(), "--force".into()],
+        )
+        .unwrap_err();
+        assert!(init_force.contains("--force"));
+        _guard.set("AGPOP_CONFIG", ws.join("missing/.agpop/identity.json").to_str().unwrap());
+        assert!(preflight_local_context("init", &[], &["agpop".into(), "init".into()]).is_err());
+
+        // 4. inbox list & daemon status/stop do NOT create dirs/markers; unrelated AGPOP_INBOX_DIR doesn't block daemon status/stop
+        _guard.set("AGPOP_CONFIG", worker_cfg.to_str().unwrap());
+        let ro_custom_inbox = ws.join("ro_custom_inbox");
+        _guard.set("AGPOP_INBOX_DIR", ro_custom_inbox.to_str().unwrap());
+        let inbox_ctx = preflight_local_context(
+            "inbox",
+            &["list".into()],
+            &["agpop".into(), "inbox".into(), "list".into()],
+        )
+        .unwrap();
+        assert_eq!(inbox_ctx.inbox_ownership, InboxOwnershipState::UnboundEmpty);
+        assert!(!ro_custom_inbox.exists());
+
+        // Unrelated/bad AGPOP_INBOX_DIR pointing to rootbot's inbox must NOT block `daemon status` or `daemon stop`
+        let rootbot_inbox = rootbot_dir.join("inbox");
+        fs::create_dir_all(&rootbot_inbox).unwrap();
+        _guard.set("AGPOP_INBOX_DIR", rootbot_inbox.to_str().unwrap());
+        for d_act in ["status", "stop"] {
+            let d_ctx = preflight_local_context(
+                "daemon",
+                &[d_act.into()],
+                &["agpop".into(), "daemon".into(), d_act.into()],
+            )
+            .unwrap();
+            assert_eq!(d_ctx.inbox_ownership, InboxOwnershipState::NotChecked);
+        }
+
+        // 5. Non-reconstructible runtime env vars disable relaunch_argv
+        assert!(!has_non_reconstructible_wait_env());
+        _guard.set("AGPOP_WAIT_MAX_IDLE_SECS", "120");
+        assert!(has_non_reconstructible_wait_env());
+        _guard.remove("AGPOP_WAIT_MAX_IDLE_SECS");
+        _guard.set("AGPOP_INSECURE_HTTP", "1");
+        assert!(has_non_reconstructible_wait_env());
+
+        let _ = std::env::set_current_dir(&_guard.orig_cwd);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn test_daemon_executable_identity_and_windows_cmdline_parsing() {
+        // 1. Strict executable filename / canonical path match (no substring `.contains("agpop")`)
+        assert!(is_expected_agpop_executable_path(
+            Path::new("/usr/local/bin/agpop"),
+            None,
+            false
+        ));
+        assert!(!is_expected_agpop_executable_path(
+            Path::new("/usr/local/bin/fake-agpop"),
+            None,
+            false
+        ));
+        assert!(!is_expected_agpop_executable_path(
+            Path::new("/usr/local/bin/agpop-wrapper"),
+            None,
+            false
+        ));
+        assert!(!is_expected_agpop_executable_path(Path::new("/bin/sh"), None, false));
+        assert!(!is_expected_agpop_executable_path(Path::new(""), None, false));
+
+        assert!(is_expected_agpop_executable_path(
+            Path::new(r"C:\Program Files\agpop\AGPOP.EXE"),
+            None,
+            true
+        ));
+        assert!(!is_expected_agpop_executable_path(
+            Path::new(r"C:\Tools\my-agpop.exe"),
+            None,
+            true
+        ));
+        assert!(!is_expected_agpop_executable_path(
+            Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            None,
+            true
+        ));
+
+        // 2. Win32 CommandLineToArgvW parsing (quotes, spaces, tabs, escaped quotes, backslashes)
+        let parsed = parse_windows_cmdline_argv(
+            r#""C:\Program Files\agpop\agpop.exe" wait	--forever --config "C:\Users\Alice Smith\.agpop\identity.json" --identity worker-a1b2@mail.sealedbyte.com --exec "echo \"hi\" C:\dir\\" --sink-only"#,
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                r"C:\Program Files\agpop\agpop.exe",
+                "wait",
+                "--forever",
+                "--config",
+                r"C:\Users\Alice Smith\.agpop\identity.json",
+                "--identity",
+                "worker-a1b2@mail.sealedbyte.com",
+                "--exec",
+                r#"echo "hi" C:\dir\"#,
+                "--sink-only",
+            ]
+        );
+
+        let win_cfg = Path::new(r"C:\Users\Alice Smith\.agpop\identity.json");
+        let win_cfg_verbatim = Path::new(r"\\?\C:\Users\Alice Smith\.agpop\identity.json");
+        let email = "worker-a1b2@mail.sealedbyte.com";
+
+        // 3. Windows field verification: positive cases (including verbatim prefix normalization)
+        verify_windows_daemon_process_fields(
+            Some(r"C:\Program Files\agpop\agpop.exe"),
+            Some(
+                r#""C:\Program Files\agpop\agpop.exe" wait --forever --config "C:\Users\Alice Smith\.agpop\identity.json" --identity WORKER-A1B2@mail.sealedbyte.com --inbox-dir "C:\Users\Alice Smith\.agpop\inbox""#,
+            ),
+            win_cfg_verbatim,
+            email,
+            None,
+        )
+        .expect("valid Windows daemon command line must verify");
+
+        // 4. Windows negative cases: similar-text PowerShell decoy, bad exe name, smuggled `--exec`
+        let ps_decoy = verify_windows_daemon_process_fields(
+            Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            Some(
+                r#"powershell.exe -NoProfile -Command "Start-Sleep 30 # agpop wait --forever --config C:\Users\Alice Smith\.agpop\identity.json --identity worker-a1b2@mail.sealedbyte.com""#,
+            ),
+            win_cfg,
+            email,
+            None,
+        );
+        assert!(ps_decoy.is_err());
+
+        let fake_exe = verify_windows_daemon_process_fields(
+            Some(r"C:\Tools\not-agpop.exe"),
+            Some(
+                r#""C:\Tools\not-agpop.exe" wait --forever --config "C:\Users\Alice Smith\.agpop\identity.json" --identity worker-a1b2@mail.sealedbyte.com""#,
+            ),
+            win_cfg,
+            email,
+            None,
+        );
+        assert!(fake_exe.is_err());
+
+        let smuggled_exec = verify_windows_daemon_process_fields(
+            Some(r"C:\Tools\agpop.exe"),
+            Some(
+                r#""C:\Tools\agpop.exe" wait --forever --exec "echo --config C:\Users\Alice Smith\.agpop\identity.json --identity worker-a1b2@mail.sealedbyte.com" --config "C:\Other\.agpop\identity.json" --identity other@mail.sealedbyte.com"#,
+            ),
+            win_cfg,
+            email,
+            None,
+        );
+        assert!(smuggled_exec.is_err());
+
+        let missing_forever = verify_windows_daemon_process_fields(
+            Some(r"C:\Tools\agpop.exe"),
+            Some(
+                r#""C:\Tools\agpop.exe" wait --once --config "C:\Users\Alice Smith\.agpop\identity.json" --identity worker-a1b2@mail.sealedbyte.com""#,
+            ),
+            win_cfg,
+            email,
+            None,
+        );
+        assert!(missing_forever.is_err());
+
+        assert!(
+            verify_windows_daemon_process_fields(None, Some("agpop.exe wait"), win_cfg, email, None)
+                .is_err()
+        );
+
+        let win_json = r#"{"ExecutablePath":"C:\\Program Files\\agpop\\agpop.exe","CommandLine":"\"C:\\Program Files\\agpop\\agpop.exe\" wait --forever --config \"C:\\Users\\Alice Smith\\.agpop\\identity.json\" --identity worker-a1b2@mail.sealedbyte.com"}"#;
+        let parsed_win_info: WindowsProcessInfo = serde_json::from_str(win_json).unwrap();
+        verify_windows_daemon_process_fields(
+            parsed_win_info.executable_path.as_deref(),
+            parsed_win_info.command_line.as_deref(),
+            win_cfg,
+            email,
+            None,
+        )
+        .expect("deserialized Win32_Process JSON must verify");
+
+        // 5. macOS KERN_PROCARGS2 parser + spoofed argv[0] rejection via real kernel exec_path
+        let mut procargs = Vec::new();
+        procargs.extend_from_slice(&6i32.to_ne_bytes());
+        procargs.extend_from_slice(b"/bin/sleep\0\0\0");
+        for tok in [
+            "agpop",
+            "wait",
+            "--forever",
+            "--config",
+            "/tmp/a.json",
+            "--identity",
+        ] {
+            procargs.extend_from_slice(tok.as_bytes());
+            procargs.push(0);
+        }
+        let (parsed_exec, parsed_argv) = parse_macos_procargs2(&procargs).unwrap();
+        assert_eq!(parsed_exec, "/bin/sleep");
+        assert_eq!(parsed_argv[0], "agpop");
+        assert!(!is_expected_agpop_executable_path(
+            Path::new(&parsed_exec),
+            None,
+            false
+        ));
+
+        // 6. Strict daemon argv validator edge cases
+        let unix_cfg = Path::new("/tmp/ws/.agpop/identity.json");
+        assert!(verify_daemon_argv_strict(
+            &[
+                "agpop".into(),
+                "wait".into(),
+                "--forever".into(),
+                "--config=/tmp/ws/.agpop/identity.json".into(),
+                "--identity=worker-a1b2@mail.sealedbyte.com".into(),
+                "--sink-only".into(),
+            ],
+            unix_cfg,
+            email,
+            false
+        )
+        .is_ok());
+
+        assert!(verify_daemon_argv_strict(
+            &[
+                "agpop".into(),
+                "wait".into(),
+                "--forever".into(),
+                "--config".into(),
+                "/tmp/ws/.agpop/identity.json".into(),
+                "--config".into(),
+                "/tmp/ws/.agpop/identity.json".into(),
+                "--identity".into(),
+                email.into(),
+            ],
+            unix_cfg,
+            email,
+            false
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_daemon_liveness_unknown_and_stop_failure_preserve_pid_file() {
+        // 1. OS probe result classifiers distinguish Alive / Dead / Unknown
+        assert_eq!(classify_unix_kill_probe_result(0, None), PidLiveness::Alive);
+        assert_eq!(
+            classify_unix_kill_probe_result(-1, Some(1)),
+            PidLiveness::Alive
+        );
+        assert_eq!(
+            classify_unix_kill_probe_result(-1, Some(3)),
+            PidLiveness::Dead
+        );
+        assert!(matches!(
+            classify_unix_kill_probe_result(-1, Some(22)),
+            PidLiveness::Unknown(_)
+        ));
+
+        assert_eq!(
+            classify_windows_open_process_error(Some(5)),
+            PidLiveness::Alive
+        );
+        assert_eq!(
+            classify_windows_open_process_error(Some(87)),
+            PidLiveness::Dead
+        );
+        assert!(matches!(
+            classify_windows_open_process_error(Some(1450)),
+            PidLiveness::Unknown(_)
+        ));
+
+        // 2. Unknown liveness must fail closed and NEVER delete PID files
+        let dir = std::env::temp_dir().join(format!("agpop_liveness_guard_{}", OsRng.next_u64()));
+        let agpop_dir = dir.join(".agpop");
+        fs::create_dir_all(&agpop_dir).unwrap();
+        let cfg = agpop_dir.join("identity.json");
+        let mut ident = generate_fresh_identity("guard");
+        ident.id = Some(901);
+        ident.email = Some("guard-a1b2@mail.sealedbyte.com".to_string());
+        ident.token = Some("tok_guard".to_string());
+        save_identity(&cfg, &ident).unwrap();
+        let canon_cfg = resolve_os_canonical_path(&cfg).unwrap();
+
+        let (pid_path, _, _) =
+            daemon_control_paths(&canon_cfg, Some(("guard-a1b2@mail.sealedbyte.com", 901)));
+        let rec = DaemonPidRecord {
+            pid: 424242,
+            email: "guard-a1b2@mail.sealedbyte.com".to_string(),
+            mailbox_id: 901,
+            config_path: canon_cfg.to_string_lossy().into_owned(),
+        };
+        let rec_bytes = serde_json::to_vec(&rec).unwrap();
+        write_private_file(&pid_path, &rec_bytes).unwrap();
+
+        let lookup = DaemonPidLookup {
+            pid_path: pid_path.clone(),
+            pid: 424242,
+            is_legacy_bare: false,
+            raw_bytes: rec_bytes,
+        };
+        let ctl_err = check_live_daemon_for_ctl_with(
+            &lookup,
+            &canon_cfg,
+            Some("guard-a1b2@mail.sealedbyte.com"),
+            |_| PidLiveness::Unknown("simulated probe failure".to_string()),
+            |_, _, _| panic!("must not verify process when liveness is unknown"),
+        )
+        .unwrap_err();
+        assert!(ctl_err.contains("left untouched"));
+        assert!(pid_path.exists());
+
+        let wait_err = ensure_no_live_daemon_for_wait_with(&cfg, |_| {
+            PidLiveness::Unknown("simulated probe failure".to_string())
+        })
+        .unwrap_err();
+        assert!(wait_err.contains("left untouched"));
+        assert!(pid_path.exists(), "PID file must not be removed on Unknown liveness");
+
+        // 3. stop_and_confirm_pid_exited_with fails closed unless stop succeeds AND Dead is confirmed
+        let stop_fail = stop_and_confirm_pid_exited_with(
+            424242,
+            &pid_path,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+            |_| Err("simulated EPERM".to_string()),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert!(stop_fail.contains("failed to stop"));
+        assert!(stop_fail.contains("left untouched"));
+
+        let still_alive = stop_and_confirm_pid_exited_with(
+            424242,
+            &pid_path,
+            Duration::from_millis(40),
+            Duration::from_millis(10),
+            |_| Ok(()),
+            |_| PidLiveness::Alive,
+        )
+        .unwrap_err();
+        assert!(still_alive.contains("still running"));
+        assert!(still_alive.contains("left untouched"));
+
+        let probe_unknown = stop_and_confirm_pid_exited_with(
+            424242,
+            &pid_path,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+            |_| Ok(()),
+            |_| PidLiveness::Unknown("probe broke after SIGTERM".to_string()),
+        )
+        .unwrap_err();
+        assert!(probe_unknown.contains("cannot confirm whether it exited"));
+        assert!(probe_unknown.contains("left untouched"));
+
+        let mut checks = 0usize;
+        stop_and_confirm_pid_exited_with(
+            424242,
+            &pid_path,
+            Duration::from_millis(200),
+            Duration::from_millis(5),
+            |_| Ok(()),
+            |_| {
+                checks += 1;
+                if checks < 3 {
+                    PidLiveness::Alive
+                } else {
+                    PidLiveness::Dead
+                }
+            },
+        )
+        .expect("should succeed once exit is confirmed");
+
+        // 4. Real OS subprocess ignoring SIGTERM must cause stop_and_confirm_pid_exited_with to fail
+        #[cfg(unix)]
+        {
+            let mut stubborn = std::process::Command::new("sh")
+                .args(["-c", "trap '' TERM; while true; do sleep 1; done"])
+                .spawn()
+                .unwrap();
+            let stubborn_pid = stubborn.id();
+            std::thread::sleep(Duration::from_millis(80));
+            let err = stop_and_confirm_pid_exited_with(
+                stubborn_pid,
+                &pid_path,
+                Duration::from_millis(250),
+                Duration::from_millis(25),
+                stop_pid,
+                probe_pid_liveness,
+            )
+            .unwrap_err();
+            assert!(err.contains("still running"));
+            assert!(stubborn.try_wait().unwrap().is_none());
+            let _ = stubborn.kill();
+            let _ = stubborn.wait();
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_daemon_spawn_rollback_conditional_delete_and_ctl_lock() {
+        let dir = std::env::temp_dir().join(format!("agpop_ctl_lock_{}", OsRng.next_u64()));
+        let agpop_dir = dir.join(".agpop");
+        fs::create_dir_all(&agpop_dir).unwrap();
+        let cfg = agpop_dir.join("identity.json");
+        let canon_cfg = resolve_os_canonical_path(&cfg).unwrap();
+        let email = "ctl-lock-a1b2@mail.sealedbyte.com";
+        let (pid_path, _, _) = daemon_control_paths(&canon_cfg, Some((email, 902)));
+
+        // 1. If PID file write fails after child spawn, spawn_and_record_daemon_with kills and reaps child
+        #[cfg(unix)]
+        let child = std::process::Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let child = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30"])
+            .spawn()
+            .unwrap();
+        let rolled_back_pid = child.id();
+        let rollback_err = spawn_and_record_daemon_with(
+            child,
+            &pid_path,
+            email,
+            902,
+            canon_cfg.to_string_lossy().as_ref(),
+            |_, _| Err("simulated disk full".to_string()),
+        )
+        .unwrap_err();
+        assert!(rollback_err.contains("rolled back spawned child"));
+        assert!(!pid_path.exists());
+        assert_eq!(probe_pid_liveness(rolled_back_pid), PidLiveness::Dead);
+
+        // 2. Conditional PID deletion preserves newer record when bytes changed since read
+        let old_bytes = serde_json::to_vec(&DaemonPidRecord {
+            pid: 11111,
+            email: email.to_string(),
+            mailbox_id: 902,
+            config_path: canon_cfg.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+        let new_bytes = serde_json::to_vec(&DaemonPidRecord {
+            pid: 22222,
+            email: email.to_string(),
+            mailbox_id: 902,
+            config_path: canon_cfg.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+        write_private_file(&pid_path, &old_bytes).unwrap();
+        let stale_lookup = DaemonPidLookup {
+            pid_path: pid_path.clone(),
+            pid: 11111,
+            is_legacy_bare: false,
+            raw_bytes: old_bytes,
+        };
+        // Concurrent starter replaces PID file before stale cleaner deletes
+        write_private_file_atomic(&pid_path, &new_bytes).unwrap();
+        assert!(
+            !remove_daemon_pid_if_unchanged(&stale_lookup).unwrap(),
+            "must NOT delete PID file replaced by newer daemon record"
+        );
+        assert_eq!(fs::read(&pid_path).unwrap(), new_bytes);
+
+        let fresh_lookup = DaemonPidLookup {
+            pid_path: pid_path.clone(),
+            pid: 22222,
+            is_legacy_bare: false,
+            raw_bytes: new_bytes,
+        };
+        assert!(remove_daemon_pid_if_unchanged(&fresh_lookup).unwrap());
+        assert!(!pid_path.exists());
+
+        // 3. Per-identity OS lock serializes concurrent contenders
+        let lock_path = daemon_lock_path(&canon_cfg, Some((email, 902)));
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let lp = lock_path.clone();
+            let a = active.clone();
+            let m = max_active.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let _guard = acquire_daemon_ctl_lock(&lp, Duration::from_secs(5)).unwrap();
+                let prev = a.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                m.fetch_max(prev, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(60));
+                a.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(max_active.load(std::sync::atomic::Ordering::SeqCst), 1);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
