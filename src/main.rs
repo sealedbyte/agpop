@@ -3277,7 +3277,7 @@ fn daemon_control_paths(
     }
 }
 
-const DAEMON_CTL_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+const DAEMON_CTL_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn daemon_lock_path(canon_config: &Path, ready_owner: Option<(&str, u64)>) -> PathBuf {
     let config_dir = canon_config
@@ -7201,14 +7201,45 @@ where
     let pid_bytes = serde_json::to_vec(&pid_rec)
         .map_err(|e| format!("failed to serialize daemon pid record: {e}"))?;
     if let Err(write_err) = write_pid_fn(pid_path, &pid_bytes) {
-        let _ = child.kill();
-        let _ = child.wait();
+        let kill_res = child.kill();
+        let wait_res = child.wait();
+        if kill_res.is_ok() && wait_res.is_ok() {
+            return Err(format!(
+                "failed to write daemon pid record '{}': {write_err}; rolled back spawned child pid {pid}",
+                pid_path.display()
+            ));
+        }
         return Err(format!(
-            "failed to write daemon pid record '{}': {write_err}; rolled back spawned child pid {pid}",
+            "failed to write daemon pid record '{}': {write_err}; attempted rollback of spawned child pid {pid} (kill={kill_res:?}, wait={wait_res:?}); inspect manually",
             pid_path.display()
         ));
     }
     Ok(pid)
+}
+
+#[cfg(windows)]
+fn clear_std_handle_inheritance() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(std_handle: u32) -> *mut std::ffi::c_void;
+        fn SetHandleInformation(object: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+    }
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    let invalid = (-1isize) as *mut std::ffi::c_void;
+
+    for std_id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: Querying process standard handles and clearing HANDLE_FLAG_INHERIT so a
+        // detached child does not hold open callers' stdout/stderr pipes on Windows.
+        let handle = unsafe { GetStdHandle(std_id) };
+        if !handle.is_null() && handle != invalid {
+            unsafe {
+                let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
 }
 
 fn cmd_daemon_ctl(
@@ -7414,6 +7445,7 @@ fn cmd_daemon_ctl(
                 use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 cmd.creation_flags(CREATE_NO_WINDOW);
+                clear_std_handle_inheritance();
             }
 
             let child = cmd
@@ -13988,12 +14020,18 @@ mod tests {
         // 1. If PID file write fails after child spawn, spawn_and_record_daemon_with kills and reaps child
         #[cfg(unix)]
         let child = std::process::Command::new("sh")
-            .args(["-c", "sleep 30"])
+            .args(["-c", "sleep 60"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         #[cfg(windows)]
         let child = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30"])
+            .args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 60"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let rolled_back_pid = child.id();

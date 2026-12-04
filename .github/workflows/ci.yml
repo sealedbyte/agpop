@@ -51,6 +51,7 @@ jobs:
             artifact: agpop-windows-arm64.exe
             rustflags: "-C target-feature=+crt-static -C link-arg=/Brepro"
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

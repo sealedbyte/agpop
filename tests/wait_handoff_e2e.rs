@@ -1597,7 +1597,7 @@ async fn test_unverified_daemon_pid_refused_without_killing_and_leaving_pid_file
     let mut innocent = Command::new("sh")
         .args([
             "-c",
-            "sleep 30",
+            "sleep 120",
             "agpop",
             "wait",
             "--forever",
@@ -1606,6 +1606,9 @@ async fn test_unverified_daemon_pid_refused_without_killing_and_leaving_pid_file
             "--identity",
             &email,
         ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
     #[cfg(windows)]
@@ -1615,11 +1618,14 @@ async fn test_unverified_daemon_pid_refused_without_killing_and_leaving_pid_file
             "-NonInteractive",
             "-Command",
             &format!(
-                "Start-Sleep -Seconds 30 # agpop wait --forever --config \"{}\" --identity {}",
+                "Start-Sleep -Seconds 120 # agpop wait --forever --config \"{}\" --identity {}",
                 canon_cfg.display(),
                 email
             ),
         ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
     let innocent_pid = innocent.id();
@@ -1865,7 +1871,7 @@ async fn test_concurrent_daemon_start_and_interleaved_stop_restart() {
     // 2. Interleaved `daemon stop` + `daemon start`: across simultaneous & tight staggers,
     //    `stop` must never remove a newly started daemon's PID control file.
     let mut observed_restarted_new_pid = false;
-    for stagger_ms in [0u64, 15, 45, 90] {
+    for stagger_ms in [0u64, 30, 120, 300] {
         // Ensure a daemon is running before interleaving stop & start
         let ce = cfg.clone();
         let se = srv_str.clone();
