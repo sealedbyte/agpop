@@ -7006,6 +7006,7 @@ async fn cmd_reply_with_options_and_meta_receipt(
     .await
 }
 
+#[cfg(any(unix, test))]
 fn classify_unix_kill_probe_result(rc: i32, raw_errno: Option<i32>) -> PidLiveness {
     if rc == 0 || raw_errno == Some(1) {
         // rc == 0 or EPERM (1) means the PID exists
