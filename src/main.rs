@@ -3343,9 +3343,20 @@ struct DaemonCtlLock {
     _file: fs::File,
 }
 
-fn resolve_consumer_lock_dir() -> Result<PathBuf, String> {
-    if let Some(custom) = non_empty_env_var("AGPOP_HOME")? {
-        return Ok(PathBuf::from(custom.trim()).join("locks"));
+fn resolve_consumer_lock_dir_from_override(
+    agpop_home_override: Option<&str>,
+) -> Result<PathBuf, String> {
+    if let Some(custom) = agpop_home_override {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if !p.is_absolute() {
+                return Err(format!(
+                    "invalid AGPOP_HOME '{trimmed}': must be an absolute path so per-mailbox consumer locks stay anchored across working directories"
+                ));
+            }
+            return Ok(p.join("locks"));
+        }
     }
     #[cfg(test)]
     {
@@ -3354,43 +3365,35 @@ fn resolve_consumer_lock_dir() -> Result<PathBuf, String> {
     #[cfg(not(test))]
     {
         if let Some(home) = resolve_shared_user_agpop_dir() {
+            if !home.is_absolute() {
+                return Err(format!(
+                    "invalid user home directory '{}': must be an absolute path for consumer locks",
+                    home.display()
+                ));
+            }
             return Ok(home.join("locks"));
         }
         #[cfg(windows)]
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
             let trimmed = local_app_data.trim();
             if !trimmed.is_empty() {
-                return Ok(PathBuf::from(trimmed).join("agpop").join("locks"));
+                let p = PathBuf::from(trimmed);
+                if p.is_absolute() {
+                    return Ok(p.join("agpop").join("locks"));
+                }
             }
         }
-        Err("cannot determine user-level private lock directory (set HOME, USERPROFILE, or AGPOP_HOME)".to_string())
+        Err("cannot determine user-level private lock directory (set HOME, USERPROFILE, or an absolute AGPOP_HOME)".to_string())
     }
 }
 
+fn resolve_consumer_lock_dir() -> Result<PathBuf, String> {
+    let custom = non_empty_env_var("AGPOP_HOME")?;
+    resolve_consumer_lock_dir_from_override(custom.as_deref())
+}
+
 fn normalize_server_for_lock_key(server_endpoint: Option<&str>, server_addr: SocketAddr) -> String {
-    let raw = server_endpoint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| server_addr.to_string());
-    let lower = raw.to_ascii_lowercase();
-    let stripped = lower
-        .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))
-        .unwrap_or(lower.as_str())
-        .trim_end_matches('/');
-    let host_port = stripped.split('/').next().unwrap_or(stripped);
-    if host_port.starts_with('[') {
-        if host_port.contains("]:") {
-            host_port.to_string()
-        } else {
-            format!("{host_port}:443")
-        }
-    } else if host_port.contains(':') {
-        host_port.to_string()
-    } else {
-        format!("{host_port}:443")
-    }
+    canonical_receive_endpoint(server_endpoint, server_addr)
 }
 
 fn consumer_lock_path(lock_dir: &Path, norm_server: &str, mailbox_id: u64) -> PathBuf {
@@ -14582,35 +14585,52 @@ mod tests {
         fs::create_dir_all(cfg_a.parent().unwrap()).unwrap();
         fs::create_dir_all(cfg_b.parent().unwrap()).unwrap();
 
-        // 1. Canonical server normalization keeps scheme/trailing slash/default port consistent
-        //    and preserves explicit ports & IPv6 brackets.
-        let addr_443: SocketAddr = "127.0.0.1:443".parse().unwrap();
-        let addr_8080: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-        let k1 = normalize_server_for_lock_key(Some("MAIL.SEALEDBYTE.COM"), addr_443);
-        let k2 = normalize_server_for_lock_key(Some("https://mail.sealedbyte.com/"), addr_443);
-        let k3 = normalize_server_for_lock_key(Some("https://mail.sealedbyte.com:443/"), addr_443);
-        assert_eq!(k1, "mail.sealedbyte.com:443");
+        // 1. Canonical server normalization aligns with transport's effective receive endpoint:
+        //    - domain ports 443/8080/19080 collapse to `https://<host>`
+        //    - explicit non-mapped domain ports (e.g. 8443) stay distinct
+        //    - loopback servers preserve distinct ports under `http://<addr>`
+        let dom_443: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        let dom_8080: SocketAddr = "203.0.113.10:8080".parse().unwrap();
+        let dom_19080: SocketAddr = "203.0.113.10:19080".parse().unwrap();
+        let dom_8443: SocketAddr = "203.0.113.10:8443".parse().unwrap();
+        let loop_54321: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        let loop_54322: SocketAddr = "127.0.0.1:54322".parse().unwrap();
+
+        let k1 = normalize_server_for_lock_key(Some("MAIL.SEALEDBYTE.COM"), dom_443);
+        let k2 = normalize_server_for_lock_key(Some("https://mail.sealedbyte.com/"), dom_443);
+        let k3 = normalize_server_for_lock_key(Some("mail.sealedbyte.com:8080"), dom_8080);
+        let k4 = normalize_server_for_lock_key(Some("https://MAIL.SEALEDBYTE.COM.:19080/"), dom_19080);
+        assert_eq!(k1, "https://mail.sealedbyte.com");
         assert_eq!(k1, k2);
-        assert_eq!(k2, k3);
+        assert_eq!(k1, k3);
+        assert_eq!(k1, k4);
         assert_eq!(
-            normalize_server_for_lock_key(Some("https://[::1]/"), addr_443),
-            "[::1]:443"
+            normalize_server_for_lock_key(Some("mail.sealedbyte.com:8443"), dom_8443),
+            "https://mail.sealedbyte.com:8443"
         );
-        assert_eq!(
-            normalize_server_for_lock_key(Some("http://[::1]:8443/"), addr_443),
-            "[::1]:8443"
-        );
+
+        let k_loop1 = normalize_server_for_lock_key(Some("localhost:54321"), loop_54321);
+        let k_loop1_ip = normalize_server_for_lock_key(Some("127.0.0.1:54321"), loop_54321);
+        let k_loop2 = normalize_server_for_lock_key(None, loop_54322);
+        assert_eq!(k_loop1, "http://127.0.0.1:54321");
+        assert_eq!(k_loop1, k_loop1_ip);
+        assert_eq!(k_loop2, "http://127.0.0.1:54322");
         assert_ne!(
-            consumer_lock_path(&lock_dir, &k1, 701),
-            consumer_lock_path(&lock_dir, "127.0.0.1:8080", 701)
+            consumer_lock_path(&lock_dir, &k_loop1, 701),
+            consumer_lock_path(&lock_dir, &k_loop2, 701)
         );
         assert_ne!(
             consumer_lock_path(&lock_dir, &k1, 701),
             consumer_lock_path(&lock_dir, &k1, 702)
         );
+
+        // Relative AGPOP_HOME must be rejected so locks never drift with CWD
+        let rel_err = resolve_consumer_lock_dir_from_override(Some(".agpop-home")).unwrap_err();
+        assert!(rel_err.contains("absolute"));
+        let abs_dir = std::env::temp_dir().join("agpop_abs_home_test");
         assert_eq!(
-            normalize_server_for_lock_key(None, addr_8080),
-            "127.0.0.1:8080"
+            resolve_consumer_lock_dir_from_override(Some(abs_dir.to_str().unwrap())).unwrap(),
+            abs_dir.join("locks")
         );
 
         // 2. Acquiring lock writes holder JSON; second acquisition fails with Conflict

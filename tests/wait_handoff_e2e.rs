@@ -2452,3 +2452,224 @@ fn test_inbox_list_broken_pipe_exits_quietly_without_stderr_panic() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_equivalent_endpoints_share_consumer_lock_and_relative_agpop_home_rejected() {
+    let ws = unique_test_dir("equiv_ep_rel_home");
+    let user_home = ws.join("abs_agpop_home");
+    let ws_a = ws.join("ws_a");
+    let ws_b = ws.join("ws_b");
+    let cfg_a = ws_a.join(".agpop/identity.json");
+    let cfg_b = ws_b.join(".agpop/identity.json");
+
+    let mailbox_id = 7321u64;
+    let _ = setup_identity_at(&cfg_a, mailbox_id, "equiv");
+    fs::create_dir_all(cfg_b.parent().unwrap()).unwrap();
+    fs::copy(&cfg_a, &cfg_b).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_agpop");
+
+    // Part A: Equivalent HTTPS domain ports (`:443`, `:19080`, `https://HOST:8080/`) map to the
+    //         same effective receive endpoint and share one consumer lock across ws_a & ws_b.
+    let mut cmd_a = Command::new(bin);
+    clear_agpop_env(&mut cmd_a);
+    let mut child_a = cmd_a
+        .env("AGPOP_HOME", &user_home)
+        .args([
+            "wait",
+            "--once",
+            "--config",
+            cfg_a.to_str().unwrap(),
+            "--server",
+            "mail.example.invalid:443",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let locks_dir = user_home.join("locks");
+    let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut holder_pid_seen = false;
+    while tokio::time::Instant::now() < lock_deadline {
+        if let Ok(entries) = fs::read_dir(&locks_dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("consumer-") && n.ends_with(".lock"))
+                {
+                    if let Ok(raw) = fs::read_to_string(&p) {
+                        if raw.contains(&format!("\"pid\":{}", child_a.id())) {
+                            holder_pid_seen = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if holder_pid_seen {
+            break;
+        }
+        if let Some(st) = child_a.try_wait().unwrap() {
+            let mut err = String::new();
+            if let Some(mut se) = child_a.stderr.take() {
+                use std::io::Read;
+                let _ = se.read_to_string(&mut err);
+            }
+            panic!("child_a exited early ({st}): {err}");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        holder_pid_seen,
+        "child_a did not acquire consumer lock in time"
+    );
+
+    for (sub_args, ep) in [
+        (vec!["pop"], "mail.example.invalid:19080"),
+        (vec!["wait", "--once"], "https://MAIL.EXAMPLE.INVALID:8080/"),
+    ] {
+        let cb = cfg_b.clone();
+        let uh = user_home.clone();
+        let ep_s = ep.to_string();
+        let out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.env("AGPOP_HOME", &uh)
+                .args(sub_args)
+                .args(["--config", cb.to_str().unwrap(), "--server", &ep_s])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            !out.status.success(),
+            "ws_b on equivalent domain endpoint '{ep}' must conflict with ws_a :443"
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("another receiver is already active"),
+            "expected consumer-lock conflict for '{ep}', got: {err}"
+        );
+    }
+
+    let _ = child_a.kill();
+    let _ = child_a.wait();
+
+    // Part B: Equivalent loopback (`localhost:<p1>` vs `127.0.0.1:<p1>`) must conflict,
+    //         while distinct loopback port `127.0.0.1:<p2>` stays unblocked.
+    let relay1 = MockRelay::start(mailbox_id).await;
+    let relay2 = MockRelay::start(mailbox_id).await;
+    let mut cmd_loc = Command::new(bin);
+    clear_agpop_env(&mut cmd_loc);
+    let mut child_loc = cmd_loc
+        .env("AGPOP_HOME", &user_home)
+        .args([
+            "wait",
+            "--once",
+            "--config",
+            cfg_a.to_str().unwrap(),
+            "--server",
+            &format!("localhost:{}", relay1.addr.port()),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let d_loc = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < d_loc {
+        if relay1.udp_probes.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(relay1.udp_probes.load(Ordering::SeqCst) >= 1);
+
+    let cb1 = cfg_b.clone();
+    let uh1 = user_home.clone();
+    let ep1 = relay1.addr.to_string();
+    let same_loop_pop = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.env("AGPOP_HOME", &uh1)
+            .args(["pop", "--config", cb1.to_str().unwrap(), "--server", &ep1])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!same_loop_pop.status.success());
+    assert!(
+        String::from_utf8_lossy(&same_loop_pop.stderr)
+            .contains("another receiver is already active")
+    );
+
+    let cb2 = cfg_b.clone();
+    let uh2 = user_home.clone();
+    let ep2 = relay2.addr.to_string();
+    let other_loop_pop = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.env("AGPOP_HOME", &uh2)
+            .args(["pop", "--config", cb2.to_str().unwrap(), "--server", &ep2])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        other_loop_pop.status.success(),
+        "distinct loopback server must remain unblocked: {}",
+        String::from_utf8_lossy(&other_loop_pop.stderr)
+    );
+
+    let _ = child_loc.kill();
+    let _ = child_loc.wait();
+
+    // Part C: Relative `AGPOP_HOME=.agpop-home` invoked from different CWDs must fail clearly
+    //         and must NEVER create CWD-relative lock directories.
+    for (dir, c_path, sub) in [
+        (&ws_a, &cfg_a, vec!["wait", "--once"]),
+        (&ws_b, &cfg_b, vec!["pop"]),
+    ] {
+        let d = dir.clone();
+        let c = c_path.clone();
+        let args_v = sub.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.current_dir(&d)
+                .env("AGPOP_HOME", ".agpop-home")
+                .args(args_v)
+                .args([
+                    "--config",
+                    c.to_str().unwrap(),
+                    "--server",
+                    &relay2.addr.to_string(),
+                ])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            !out.status.success(),
+            "relative AGPOP_HOME must be rejected in {}",
+            dir.display()
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("AGPOP_HOME") && err.contains("absolute"), "unexpected err: {err}");
+        assert!(
+            !dir.join(".agpop-home").exists(),
+            "relative AGPOP_HOME dir must not be created in {}",
+            dir.display()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&ws);
+}

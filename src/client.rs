@@ -1351,22 +1351,85 @@ pub async fn wait_poll_get(addr: SocketAddr, path: &str, token: &str, budget: Du
     curl_with_budget(addr,"GET",path,Some(token),None,budget)
 }
 
+pub fn canonical_https_endpoint_base(host: &str, addr: SocketAddr) -> String {
+    let clean_host = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let is_domain = !clean_host.is_empty()
+        && clean_host.parse::<std::net::IpAddr>().is_err()
+        && !is_loopback_host(&clean_host);
+    if is_domain {
+        if matches!(addr.port(), 443 | 8080 | 19080) {
+            format!("https://{clean_host}")
+        } else {
+            format!("https://{clean_host}:{}", addr.port())
+        }
+    } else {
+        format!("https://{addr}")
+    }
+}
+
+pub fn canonical_receive_endpoint(server_endpoint: Option<&str>, addr: SocketAddr) -> String {
+    let mut parsed_host: Option<String> = None;
+    let mut parsed_port: Option<u16> = None;
+
+    if let Some(raw) = server_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        let stripped = lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("http://"))
+            .unwrap_or(lower.as_str())
+            .trim_end_matches('/');
+        let authority = stripped.split('/').next().unwrap_or(stripped).trim();
+        if !authority.is_empty() {
+            if let Some(rest) = authority.strip_prefix('[') {
+                if let Some((inside, after)) = rest.split_once(']') {
+                    parsed_host = Some(inside.trim_end_matches('.').to_string());
+                    if let Some(port_s) = after.strip_prefix(':') {
+                        if let Ok(p) = port_s.parse::<u16>() {
+                            parsed_port = Some(p);
+                        }
+                    }
+                }
+            } else if let Some((h, p_s)) = authority.rsplit_once(':') {
+                if let Ok(p) = p_s.parse::<u16>() {
+                    parsed_host = Some(h.trim_end_matches('.').to_string());
+                    parsed_port = Some(p);
+                } else {
+                    parsed_host = Some(authority.trim_end_matches('.').to_string());
+                }
+            } else {
+                parsed_host = Some(authority.trim_end_matches('.').to_string());
+            }
+        }
+    }
+
+    let effective_port = parsed_port.unwrap_or_else(|| addr.port());
+    let effective_addr = SocketAddr::new(addr.ip(), effective_port);
+    let use_plain_http = !effective_addr.ip().is_unspecified()
+        && (effective_addr.ip().is_loopback()
+            || std::env::var("AGPOP_INSECURE_HTTP")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")));
+    if use_plain_http {
+        format!("http://{effective_addr}")
+    } else {
+        let host = parsed_host
+            .filter(|h| !h.is_empty())
+            .or_else(get_server_host)
+            .unwrap_or_else(|| effective_addr.ip().to_string());
+        canonical_https_endpoint_base(&host, effective_addr)
+    }
+}
+
 fn curl_with_budget(addr: SocketAddr, method: &str, path: &str, auth: Option<&str>, body: Option<&str>, budget: Duration)
  -> Result<(u16,String),Box<dyn std::error::Error + Send + Sync>> {
     use std::process::Stdio;
 
     let host_owned = get_server_host().unwrap_or_else(|| "mail.sealedbyte.com".to_string());
-    let host = host_owned.as_str();
-    let is_domain = host.parse::<std::net::IpAddr>().is_err() && !is_loopback_host(host);
-    let url = if is_domain {
-        if matches!(addr.port(), 443 | 8080 | 19080) {
-            format!("https://{host}{path}")
-        } else {
-            format!("https://{host}:{}{path}", addr.port())
-        }
-    } else {
-        format!("https://{addr}{path}")
-    };
+    let base = canonical_https_endpoint_base(&host_owned, addr);
+    let url = format!("{base}{path}");
 
     let use_stdin_cfg = auth.is_some() || body.is_some();
     let mut cmd = std::process::Command::new(CURL_BIN);
