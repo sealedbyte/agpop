@@ -934,6 +934,8 @@ async fn test_exec_hook_explicit_config_reply_accept_with_default_mailbox_a_pres
 
 fn clear_agpop_env(cmd: &mut Command) {
     for k in [
+        "AGPOP_HOME",
+        "AGPOP_DAEMON_READY_FILE",
         "AGPOP_CONFIG",
         "AGPOP_IDENTITY",
         "AGPOP_INBOX_DIR",
@@ -1222,7 +1224,8 @@ async fn test_concurrent_custom_inbox_binding_atomic_and_nonempty_unowned_reject
     let loser_id = if owner.mailbox_id == 7221 { 7222 } else { 7221 };
     assert!(!relay.polled_mailbox_ids.lock().unwrap().contains(&loser_id));
 
-    // 2. Two concurrent processes for the SAME identity A both succeed cleanly
+    // 2. Concurrent waits for the SAME identity A enforce single-consumer exclusion (1 wins,
+    //    1 rejected), and sequential reuse immediately succeeds cleanly.
     let same_custom = ws.join("same_identity_custom");
     let (same1, same2) = tokio::join!(
         spawn_race(cfg_a.clone(), email_a.clone(), same_custom.clone(), srv_str.clone()),
@@ -1230,8 +1233,27 @@ async fn test_concurrent_custom_inbox_binding_atomic_and_nonempty_unowned_reject
     );
     let same1 = same1.unwrap();
     let same2 = same2.unwrap();
-    assert!(same1.status.success(), "same1 err: {}", String::from_utf8_lossy(&same1.stderr));
-    assert!(same2.status.success(), "same2 err: {}", String::from_utf8_lossy(&same2.stderr));
+    assert_ne!(
+        same1.status.success(),
+        same2.status.success(),
+        "concurrent waits on same mailbox must allow only 1 consumer: same1={} same2={}",
+        same1.status.success(),
+        same2.status.success()
+    );
+    let loser_out = if same1.status.success() { &same2 } else { &same1 };
+    let loser_err = String::from_utf8_lossy(&loser_out.stderr);
+    assert!(
+        loser_err.contains("another receiver is already active"),
+        "expected consumer-lock conflict on second concurrent same-identity wait, got: {loser_err}"
+    );
+    let same3 = spawn_race(cfg_a.clone(), email_a.clone(), same_custom.clone(), srv_str.clone())
+        .await
+        .unwrap();
+    assert!(
+        same3.status.success(),
+        "sequential same-identity reuse on custom inbox must succeed: {}",
+        String::from_utf8_lossy(&same3.stderr)
+    );
 
     // 3. Non-empty unowned directory is rejected without writing .inbox-owner
     let unowned = ws.join("unowned_nonempty");
@@ -1994,6 +2016,373 @@ async fn test_concurrent_daemon_start_and_interleaved_stop_restart() {
     .await
     .unwrap();
     assert!(end_stop.status.success());
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_user_level_consumer_lock_across_duplicate_workspaces_and_instant_takeover() {
+    let ws = unique_test_dir("user_consumer_lock");
+    let user_home = ws.join("user_home_agpop");
+    let ws_a = ws.join("ws_a");
+    let ws_b = ws.join("ws_b");
+    let ws_other = ws.join("ws_other");
+    let cfg_a = ws_a.join(".agpop/identity.json");
+    let cfg_b = ws_b.join(".agpop/identity.json");
+    let cfg_other = ws_other.join(".agpop/identity.json");
+
+    let mailbox_id = 7301u64;
+    let other_id = 7302u64;
+    let (email, pk_bytes) = setup_identity_at(&cfg_a, mailbox_id, "shared");
+    // Copy exact same identity.json into ws_b (simulates duplicate workspace config copy)
+    fs::create_dir_all(cfg_b.parent().unwrap()).unwrap();
+    fs::copy(&cfg_a, &cfg_b).unwrap();
+    let (_other_email, other_pk) = setup_identity_at(&cfg_other, other_id, "other");
+
+    // Pre-seed one local mail file in ws_b/.agpop/inbox so inbox list/read can be verified
+    let inbox_b = ws_b.join(".agpop/inbox");
+    fs::create_dir_all(&inbox_b).unwrap();
+    let seed_msg = make_signed_sealed_msg(
+        &[88u8; 32],
+        "coord@mail.sealedbyte.com",
+        &pk_bytes,
+        &email,
+        730001,
+        1_760_000_200_000,
+        "Existing History",
+        "Body from history",
+    );
+    let history_item = agentpop::types::CleartextMailPayload {
+        from: "coord@mail.sealedbyte.com".to_string(),
+        to: email.clone(),
+        subject: "Existing History".to_string(),
+        text: "Body from history".to_string(),
+        received_at_ms: 1_760_000_200_000,
+        ..Default::default()
+    };
+    let _ = agentpop::client::write_new_private_mail_file(
+        &inbox_b,
+        1_760_000_200_000,
+        730001,
+        &serde_json::to_vec(&history_item).unwrap(),
+    )
+    .unwrap();
+    let _ = seed_msg;
+
+    let relay = MockRelay::start(mailbox_id).await;
+    relay.pubkey_routes.lock().unwrap().insert(
+        mailbox_id,
+        serde_json::json!({
+            "pubkey": hex::encode(other_pk),
+            "sender_email": email,
+            "to": "other@mail.sealedbyte.com",
+            "max_msg_bytes": 65536,
+        }),
+    );
+
+    let bin = env!("CARGO_BIN_EXE_agpop");
+    let srv_str = relay.addr.to_string();
+
+    // 1. Start `wait --once` in ws_a holding the user-level consumer lock
+    let mut cmd_a = Command::new(bin);
+    clear_agpop_env(&mut cmd_a);
+    let mut child_a = cmd_a
+        .env("AGPOP_HOME", &user_home)
+        .args([
+            "wait",
+            "--once",
+            "--config",
+            cfg_a.to_str().unwrap(),
+            "--server",
+            &srv_str,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait until child_a has entered its first polling cycle (UDP probe received by MockRelay)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if relay.udp_probes.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        if let Some(st) = child_a.try_wait().unwrap() {
+            panic!("child_a exited unexpectedly early with status {st}");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(relay.udp_probes.load(Ordering::SeqCst) >= 1);
+
+    let polls_before = relay
+        .polled_mailbox_ids
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|&&id| id == mailbox_id)
+        .count();
+
+    // 2. While ws_a holds the consumer lock:
+    //    - ws_b `wait --once` must fail before sending any network poll
+    //    - ws_b `pop` must fail before sending any network poll
+    //    - ws_b `daemon start --sink-only` must fail and NOT write a daemon PID file
+    for sub_args in [
+        vec!["wait", "--once"],
+        vec!["pop"],
+        vec!["daemon", "start", "--sink-only"],
+    ] {
+        let cb = cfg_b.clone();
+        let sb = srv_str.clone();
+        let uh = user_home.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.env("AGPOP_HOME", &uh).args(sub_args).args([
+                "--config",
+                cb.to_str().unwrap(),
+                "--server",
+                &sb,
+            ]);
+            cmd.output().unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            !out.status.success(),
+            "duplicate consumer in ws_b must be rejected while ws_a holds lock"
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("another receiver is already active"),
+            "expected clear consumer-lock conflict error, got: {err}"
+        );
+    }
+
+    let polls_after = relay
+        .polled_mailbox_ids
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|&&id| id == mailbox_id)
+        .count();
+    assert_eq!(
+        polls_after, polls_before,
+        "rejected ws_b wait/pop/daemon start must fail BEFORE sending any poll request"
+    );
+    let b_pid_files: Vec<_> = fs::read_dir(ws_b.join(".agpop"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".pid"))
+        .collect();
+    assert!(
+        b_pid_files.is_empty(),
+        "failed daemon start in ws_b must not leave daemon PID file: {b_pid_files:?}"
+    );
+
+    // 3. While ws_a holds the consumer lock, ws_b CAN still `send`, `inbox list`, `inbox read`,
+    //    and a different mailbox (`ws_other`, 7302) CAN still `pop`.
+    let cb_send = cfg_b.clone();
+    let sb_send = srv_str.clone();
+    let uh_send = user_home.clone();
+    let send_out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.env("AGPOP_HOME", &uh_send)
+            .args([
+                "send",
+                "--config",
+                cb_send.to_str().unwrap(),
+                "--server",
+                &sb_send,
+                "--to",
+                "other@mail.sealedbyte.com",
+                "--subject",
+                "Ping from ws_b",
+                "--body",
+                "Sending stays unlocked",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        send_out.status.success(),
+        "send in ws_b must work while ws_a holds consumer lock: {}",
+        String::from_utf8_lossy(&send_out.stderr)
+    );
+    assert_eq!(relay.recorded_sends.lock().unwrap().len(), 1);
+
+    for inbox_args in [vec!["inbox", "list"], vec!["inbox", "read", "latest"]] {
+        let cb = cfg_b.clone();
+        let sb = srv_str.clone();
+        let uh = user_home.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.env("AGPOP_HOME", &uh)
+                .args(inbox_args)
+                .args(["--config", cb.to_str().unwrap(), "--server", &sb])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "inbox command in ws_b must succeed while ws_a waits: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let co = cfg_other.clone();
+    let so = srv_str.clone();
+    let uho = user_home.clone();
+    let other_pop = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.env("AGPOP_HOME", &uho)
+            .args([
+                "pop",
+                "--config",
+                co.to_str().unwrap(),
+                "--server",
+                &so,
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        other_pop.status.success(),
+        "other mailbox must not be blocked by 7301 consumer lock: {}",
+        String::from_utf8_lossy(&other_pop.stderr)
+    );
+
+    // 4. Takeover 1 (normal exit): deliver mail to ws_a -> ws_a saves & exits 0 -> ws_b pop takes over immediately
+    relay.enqueue(make_signed_sealed_msg(
+        &[88u8; 32],
+        "coord@mail.sealedbyte.com",
+        &pk_bytes,
+        &email,
+        730101,
+        1_760_000_210_000,
+        "Mail for A",
+        "A wakes up",
+    ));
+    let a_out = tokio::task::spawn_blocking(move || child_a.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        a_out.status.success(),
+        "child_a err: {}",
+        String::from_utf8_lossy(&a_out.stderr)
+    );
+    assert!(
+        ws_a.join(".agpop/inbox/mail-1760000210000-id730101.json")
+            .is_file()
+    );
+
+    let cb_take1 = cfg_b.clone();
+    let sb_take1 = srv_str.clone();
+    let uh_take1 = user_home.clone();
+    let take1 = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.env("AGPOP_HOME", &uh_take1)
+            .args([
+                "pop",
+                "--config",
+                cb_take1.to_str().unwrap(),
+                "--server",
+                &sb_take1,
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        take1.status.success(),
+        "ws_b pop must immediately take over after ws_a exits: {}",
+        String::from_utf8_lossy(&take1.stderr)
+    );
+
+    // 5. Takeover 2 (forced kill): start second ws_a wait --once, hard-kill it, then ws_b wait --once takes over immediately
+    let mut cmd_a2 = Command::new(bin);
+    clear_agpop_env(&mut cmd_a2);
+    let mut child_a2 = cmd_a2
+        .env("AGPOP_HOME", &user_home)
+        .args([
+            "wait",
+            "--once",
+            "--config",
+            cfg_a.to_str().unwrap(),
+            "--server",
+            &srv_str,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let probes_before_a2 = relay.udp_probes.load(Ordering::SeqCst);
+    let d2 = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < d2 {
+        if relay.udp_probes.load(Ordering::SeqCst) > probes_before_a2 {
+            break;
+        }
+        if let Some(st) = child_a2.try_wait().unwrap() {
+            panic!("child_a2 exited unexpectedly early with status {st}");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(relay.udp_probes.load(Ordering::SeqCst) > probes_before_a2);
+    child_a2.kill().unwrap();
+    let _ = child_a2.wait();
+
+    relay.enqueue(make_signed_sealed_msg(
+        &[88u8; 32],
+        "coord@mail.sealedbyte.com",
+        &pk_bytes,
+        &email,
+        730102,
+        1_760_000_220_000,
+        "Mail for B after kill",
+        "B takes over immediately",
+    ));
+    let cb_take2 = cfg_b.clone();
+    let sb_take2 = srv_str.clone();
+    let uh_take2 = user_home.clone();
+    let take2 = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.env("AGPOP_HOME", &uh_take2)
+            .args([
+                "wait",
+                "--once",
+                "--config",
+                cb_take2.to_str().unwrap(),
+                "--server",
+                &sb_take2,
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        take2.status.success(),
+        "ws_b wait --once must take over immediately after hard-killing ws_a: {}",
+        String::from_utf8_lossy(&take2.stderr)
+    );
+    assert!(
+        inbox_b.join("mail-1760000220000-id730102.json").is_file(),
+        "ws_b must receive mail after hard-killing ws_a"
+    );
 
     let _ = fs::remove_dir_all(&ws);
 }

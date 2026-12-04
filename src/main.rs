@@ -3150,6 +3150,7 @@ fn run_mail_exec_hook_with_identity(
     }
 
     let status_res = hook_cmd
+        .env_remove("AGPOP_DAEMON_READY_FILE")
         .env("AGPOP_SERVER", server_endpoint)
         .env("AGPOP_CONFIG", &abs_config_str)
         .env("AGPOP_INBOX_DIR", &abs_inbox_str)
@@ -3293,6 +3294,266 @@ fn daemon_lock_path(canon_config: &Path, ready_owner: Option<(&str, u64)>) -> Pa
 
 struct DaemonCtlLock {
     _file: fs::File,
+}
+
+fn resolve_consumer_lock_dir() -> Result<PathBuf, String> {
+    if let Some(custom) = non_empty_env_var("AGPOP_HOME")? {
+        return Ok(PathBuf::from(custom.trim()).join("locks"));
+    }
+    #[cfg(test)]
+    {
+        Ok(std::env::temp_dir().join(format!("agpop-test-locks-{}", std::process::id())))
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(home) = resolve_shared_user_agpop_dir() {
+            return Ok(home.join("locks"));
+        }
+        #[cfg(windows)]
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local_app_data.trim();
+            if !trimmed.is_empty() {
+                return Ok(PathBuf::from(trimmed).join("agpop").join("locks"));
+            }
+        }
+        Err("cannot determine user-level private lock directory (set HOME, USERPROFILE, or AGPOP_HOME)".to_string())
+    }
+}
+
+fn normalize_server_for_lock_key(server_endpoint: Option<&str>, server_addr: SocketAddr) -> String {
+    let raw = server_endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| server_addr.to_string());
+    let lower = raw.to_ascii_lowercase();
+    let stripped = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .unwrap_or(lower.as_str())
+        .trim_end_matches('/');
+    let host_port = stripped.split('/').next().unwrap_or(stripped);
+    if host_port.starts_with('[') {
+        if host_port.contains("]:") {
+            host_port.to_string()
+        } else {
+            format!("{host_port}:443")
+        }
+    } else if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:443")
+    }
+}
+
+fn consumer_lock_path(lock_dir: &Path, norm_server: &str, mailbox_id: u64) -> PathBuf {
+    let tag = &sha256_hex(format!("{norm_server}\0{mailbox_id}").as_bytes())[..24];
+    lock_dir.join(format!("consumer-{tag}.lock"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ConsumerLockHolder {
+    pid: u32,
+    mode: String,
+    email: String,
+    mailbox_id: u64,
+    server: String,
+    config_path: String,
+    started_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConsumerLockError {
+    Conflict(String),
+    Io(String),
+}
+
+impl std::fmt::Display for ConsumerLockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConsumerLockError::Conflict(msg) | ConsumerLockError::Io(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ConsumerLockError {}
+
+struct ConsumerLockGuard {
+    _file: fs::File,
+}
+
+fn acquire_consumer_lock_in_dir(
+    lock_dir: &Path,
+    norm_server: &str,
+    mailbox_id: u64,
+    email: &str,
+    mode: &str,
+    canon_config: &Path,
+) -> Result<ConsumerLockGuard, ConsumerLockError> {
+    use std::io::{Seek, SeekFrom};
+
+    ensure_private_dir(lock_dir).map_err(|e| {
+        ConsumerLockError::Io(format!(
+            "failed to create consumer lock directory '{}': {e}",
+            lock_dir.display()
+        ))
+    })?;
+    let lock_path = consumer_lock_path(lock_dir, norm_server, mailbox_id);
+    let mut file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&lock_path)
+                .map_err(|e| {
+                    ConsumerLockError::Io(format!(
+                        "failed to open consumer lock '{}': {e}",
+                        lock_path.display()
+                    ))
+                })?;
+            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+            f
+        }
+        #[cfg(not(unix))]
+        {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .map_err(|e| {
+                    ConsumerLockError::Io(format!(
+                        "failed to open consumer lock '{}': {e}",
+                        lock_path.display()
+                    ))
+                })?
+        }
+    };
+
+    match file.try_lock() {
+        Ok(()) => {
+            let holder = ConsumerLockHolder {
+                pid: std::process::id(),
+                mode: mode.to_string(),
+                email: email.to_string(),
+                mailbox_id,
+                server: norm_server.to_string(),
+                config_path: canon_config.to_string_lossy().into_owned(),
+                started_at_ms: now_ms(),
+            };
+            let payload = serde_json::to_vec(&holder).map_err(|e| {
+                ConsumerLockError::Io(format!("failed to serialize consumer lock metadata: {e}"))
+            })?;
+            file.set_len(0).map_err(|e| {
+                ConsumerLockError::Io(format!(
+                    "failed to truncate consumer lock '{}' after lock: {e}",
+                    lock_path.display()
+                ))
+            })?;
+            file.seek(SeekFrom::Start(0)).map_err(|e| {
+                ConsumerLockError::Io(format!(
+                    "failed to seek consumer lock '{}': {e}",
+                    lock_path.display()
+                ))
+            })?;
+            file.write_all(&payload).map_err(|e| {
+                ConsumerLockError::Io(format!(
+                    "failed to write consumer lock metadata '{}': {e}",
+                    lock_path.display()
+                ))
+            })?;
+            file.flush().map_err(|e| {
+                ConsumerLockError::Io(format!(
+                    "failed to flush consumer lock metadata '{}': {e}",
+                    lock_path.display()
+                ))
+            })?;
+            Ok(ConsumerLockGuard { _file: file })
+        }
+        Err(fs::TryLockError::WouldBlock) => {
+            let holder_opt = fs::read_to_string(&lock_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<ConsumerLockHolder>(s.trim()).ok())
+                .filter(|h| h.pid > 0 && h.mailbox_id == mailbox_id);
+            let msg = if let Some(h) = holder_opt {
+                format!(
+                    "another receiver is already active for mailbox_id={mailbox_id} on {norm_server} (holder pid={}, mode={}); refusing concurrent {mode}",
+                    h.pid, h.mode
+                )
+            } else {
+                format!(
+                    "another receiver is already active for mailbox_id={mailbox_id} on {norm_server}; refusing concurrent {mode}"
+                )
+            };
+            Err(ConsumerLockError::Conflict(msg))
+        }
+        Err(fs::TryLockError::Error(e)) => Err(ConsumerLockError::Io(format!(
+            "failed to acquire consumer lock '{}': {e}",
+            lock_path.display()
+        ))),
+    }
+}
+
+fn acquire_consumer_lock(
+    norm_server: &str,
+    mailbox_id: u64,
+    email: &str,
+    mode: &str,
+    canon_config: &Path,
+) -> Result<ConsumerLockGuard, ConsumerLockError> {
+    let lock_dir = resolve_consumer_lock_dir().map_err(ConsumerLockError::Io)?;
+    acquire_consumer_lock_in_dir(&lock_dir, norm_server, mailbox_id, email, mode, canon_config)
+}
+
+struct DaemonReadyReporter {
+    path: Option<PathBuf>,
+    signaled: bool,
+}
+
+impl DaemonReadyReporter {
+    fn from_env() -> Self {
+        let path = non_empty_env_var("AGPOP_DAEMON_READY_FILE")
+            .ok()
+            .flatten()
+            .map(PathBuf::from);
+        Self {
+            path,
+            signaled: false,
+        }
+    }
+
+    fn write_status(&mut self, msg: &str) {
+        if self.signaled {
+            return;
+        }
+        if let Some(ref p) = self.path {
+            let _ = write_private_file_atomic(p, msg.as_bytes());
+        }
+        self.signaled = true;
+    }
+
+    fn report_ok(&mut self) {
+        let pid = std::process::id();
+        self.write_status(&format!("OK:{pid}"));
+    }
+
+    fn report_err(&mut self, err: &str) {
+        self.write_status(&format!("ERR:{err}"));
+    }
+}
+
+impl Drop for DaemonReadyReporter {
+    fn drop(&mut self) {
+        if !self.signaled {
+            self.write_status("ERR:daemon child aborted before acquiring consumer lock");
+        }
+    }
 }
 
 fn acquire_daemon_ctl_lock(lock_path: &Path, lock_timeout: Duration) -> Result<DaemonCtlLock, String> {
@@ -4482,6 +4743,7 @@ async fn cmd_wait_or_pop_detailed_with_diag(
     emit_startup_diag: bool,
 ) -> Result<WaitPopBatchResult, Box<dyn std::error::Error + Send + Sync>> {
     ensure_no_live_daemon_for_wait(config_path)?;
+    let mut ready_reporter = DaemonReadyReporter::from_env();
     let hook_server_endpoint = server_endpoint
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -4494,11 +4756,51 @@ async fn cmd_wait_or_pop_detailed_with_diag(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     if forever && webhook_url.is_none() && on_mail_cmd.is_none() && !sink_only {
-        return Err(
-            "refusing to run bare `--forever` loop without `--exec` or `--webhook-url` (use `agpop wait --once` for interactive wakeup, or pass `--sink-only` for archival-only mode)"
-                .into(),
-        );
+        let msg = "refusing to run bare `--forever` loop without `--exec` or `--webhook-url` (use `agpop wait --once` for interactive wakeup, or pass `--sink-only` for archival-only mode)";
+        ready_reporter.report_err(msg);
+        return Err(msg.into());
     }
+
+    let consumer_mode = if is_pop {
+        "pop"
+    } else if forever {
+        "wait --forever"
+    } else if timeout_secs.is_none() {
+        "wait --once"
+    } else {
+        "wait --timeout"
+    };
+    let norm_server_key = normalize_server_for_lock_key(server_endpoint, server_addr);
+    let canon_config = resolve_absolute_path(config_path);
+
+    // Acquire user-level per-mailbox consumer lock BEFORE any network call whenever local
+    // identity metadata already has mailbox_id + email.
+    let mut consumer_lock: Option<ConsumerLockGuard> = match read_identity_readonly(config_path) {
+        Ok(ro_ident) => {
+            if let (Some(ro_id), Ok(ro_email)) = (
+                ro_ident.id,
+                validate_local_identity_email(ro_ident.email.as_deref()),
+            ) {
+                match acquire_consumer_lock(
+                    &norm_server_key,
+                    ro_id,
+                    &ro_email,
+                    consumer_mode,
+                    &canon_config,
+                ) {
+                    Ok(guard) => Some(guard),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        ready_reporter.report_err(&msg);
+                        return Err(msg.into());
+                    }
+                }
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    };
 
     let base_wake_mode = if !forever {
         if is_pop {
@@ -4515,10 +4817,54 @@ async fn cmd_wait_or_pop_detailed_with_diag(
     };
     let mut sticky_hook_error = false;
 
-    let ident = load_and_auto_claim(server_addr, config_path, true).await?;
-    let id = ident.id.ok_or("account not ready yet (run `agpop init --wait`)")?;
-    let token = ident.token.as_ref().ok_or("missing token")?;
-    let own_email_norm = validate_local_identity_email(ident.email.as_deref())?;
+    let ident = match load_and_auto_claim(server_addr, config_path, true).await {
+        Ok(i) => i,
+        Err(e) => {
+            ready_reporter.report_err(&e.to_string());
+            return Err(e);
+        }
+    };
+    let id = match ident.id {
+        Some(v) => v,
+        None => {
+            let msg = "account not ready yet (run `agpop init --wait`)";
+            ready_reporter.report_err(msg);
+            return Err(msg.into());
+        }
+    };
+    let token = match ident.token.as_ref() {
+        Some(t) => t,
+        None => {
+            let msg = "missing token";
+            ready_reporter.report_err(msg);
+            return Err(msg.into());
+        }
+    };
+    let own_email_norm = match validate_local_identity_email(ident.email.as_deref()) {
+        Ok(e) => e,
+        Err(e) => {
+            let msg = e.to_string();
+            ready_reporter.report_err(&msg);
+            return Err(e.into());
+        }
+    };
+    if consumer_lock.is_none() {
+        match acquire_consumer_lock(
+            &norm_server_key,
+            id,
+            &own_email_norm,
+            consumer_mode,
+            &canon_config,
+        ) {
+            Ok(guard) => consumer_lock = Some(guard),
+            Err(e) => {
+                let msg = e.to_string();
+                ready_reporter.report_err(&msg);
+                return Err(msg.into());
+            }
+        }
+    }
+    let _consumer_lock = consumer_lock;
     let token_hash = hash_token(token);
 
     let mut privkey_vec = hex::decode(&ident.privkey_hex)?;
@@ -4529,7 +4875,6 @@ async fn cmd_wait_or_pop_detailed_with_diag(
     privkey_vec.zeroize();
     let (key_id, ed25519_pubkey) = derive_ed25519_identity(&privkey_bytes);
 
-    let canon_config = resolve_absolute_path(config_path);
     let dir = inbox_dir.unwrap_or_else(|| default_inbox_dir(&canon_config));
     let resolved_inbox_dir = resolve_absolute_path(&dir);
     if let Err(err_msg) = ensure_custom_inbox_bound_if_needed(
@@ -4542,9 +4887,11 @@ async fn cmd_wait_or_pop_detailed_with_diag(
         },
     ) {
         privkey_bytes.zeroize();
+        ready_reporter.report_err(&err_msg);
         return Err(err_msg.into());
     }
     let _ = ensure_private_dir(&resolved_inbox_dir);
+    ready_reporter.report_ok();
     let config_source_str = config_source.map(ConfigSource::as_str);
 
     if emit_startup_diag {
@@ -7181,6 +7528,56 @@ fn stop_and_confirm_pid_exited(pid: u32, pid_path: &Path) -> Result<(), String> 
     )
 }
 
+fn wait_for_daemon_child_ready(
+    child: &mut std::process::Child,
+    ready_file: &Path,
+    timeout: Duration,
+) -> Result<(), String> {
+    let expected_ok = format!("OK:{}", child.id());
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(raw) = fs::read_to_string(ready_file) {
+            let trimmed = raw.trim();
+            if trimmed == expected_ok {
+                let _ = fs::remove_file(ready_file);
+                return Ok(());
+            }
+            if let Some(err_msg) = trimmed.strip_prefix("ERR:") {
+                let _ = fs::remove_file(ready_file);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err_msg.to_string());
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let err_from_file = fs::read_to_string(ready_file)
+                    .ok()
+                    .and_then(|s| s.trim().strip_prefix("ERR:").map(str::to_string));
+                let _ = fs::remove_file(ready_file);
+                return Err(err_from_file.unwrap_or_else(|| {
+                    format!("daemon child exited before acquiring consumer lock (status={status})")
+                }));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = fs::remove_file(ready_file);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to poll daemon child readiness: {e}"));
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = fs::remove_file(ready_file);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("timed out waiting for daemon child to acquire consumer lock".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(20).min(deadline - now));
+    }
+}
+
 fn spawn_and_record_daemon_with<FWrite>(
     mut child: std::process::Child,
     pid_path: &Path,
@@ -7441,6 +7838,14 @@ fn cmd_daemon_ctl(
                 cmd.arg("--sink-only");
             }
 
+            let ready_file = config_dir.join(format!(
+                ".daemon-ready-{}-{:08x}.tmp",
+                std::process::id(),
+                OsRng.next_u32()
+            ));
+            let _ = fs::remove_file(&ready_file);
+            cmd.env("AGPOP_DAEMON_READY_FILE", &ready_file);
+
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -7449,11 +7854,13 @@ fn cmd_daemon_ctl(
                 clear_std_handle_inheritance();
             }
 
-            let child = cmd
+            let mut child = cmd
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::from(log_out))
                 .stderr(std::process::Stdio::from(log_err))
                 .spawn()?;
+
+            wait_for_daemon_child_ready(&mut child, &ready_file, Duration::from_secs(10))?;
 
             let pid = spawn_and_record_daemon_with(
                 child,
@@ -14112,6 +14519,175 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(max_active.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_consumer_lock_key_normalization_conflict_and_non_truncation() {
+        let dir = std::env::temp_dir().join(format!("agpop_consumer_lock_{}", OsRng.next_u64()));
+        let lock_dir = dir.join("locks");
+        let cfg_a = dir.join("ws_a/.agpop/identity.json");
+        let cfg_b = dir.join("ws_b/.agpop/identity.json");
+        fs::create_dir_all(cfg_a.parent().unwrap()).unwrap();
+        fs::create_dir_all(cfg_b.parent().unwrap()).unwrap();
+
+        // 1. Canonical server normalization keeps scheme/trailing slash/default port consistent
+        //    and preserves explicit ports & IPv6 brackets.
+        let addr_443: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let addr_8080: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let k1 = normalize_server_for_lock_key(Some("MAIL.SEALEDBYTE.COM"), addr_443);
+        let k2 = normalize_server_for_lock_key(Some("https://mail.sealedbyte.com/"), addr_443);
+        let k3 = normalize_server_for_lock_key(Some("https://mail.sealedbyte.com:443/"), addr_443);
+        assert_eq!(k1, "mail.sealedbyte.com:443");
+        assert_eq!(k1, k2);
+        assert_eq!(k2, k3);
+        assert_eq!(
+            normalize_server_for_lock_key(Some("https://[::1]/"), addr_443),
+            "[::1]:443"
+        );
+        assert_eq!(
+            normalize_server_for_lock_key(Some("http://[::1]:8443/"), addr_443),
+            "[::1]:8443"
+        );
+        assert_ne!(
+            consumer_lock_path(&lock_dir, &k1, 701),
+            consumer_lock_path(&lock_dir, "127.0.0.1:8080", 701)
+        );
+        assert_ne!(
+            consumer_lock_path(&lock_dir, &k1, 701),
+            consumer_lock_path(&lock_dir, &k1, 702)
+        );
+        assert_eq!(
+            normalize_server_for_lock_key(None, addr_8080),
+            "127.0.0.1:8080"
+        );
+
+        // 2. Acquiring lock writes holder JSON; second acquisition fails with Conflict
+        //    WITHOUT truncating or deleting the lock file; drop releases immediately.
+        let email = "shared-bot@mail.sealedbyte.com";
+        let guard_a = acquire_consumer_lock_in_dir(
+            &lock_dir,
+            &k1,
+            701,
+            email,
+            "wait --once",
+            &cfg_a,
+        )
+        .unwrap();
+        let lp = consumer_lock_path(&lock_dir, &k1, 701);
+        let bytes_before = fs::read(&lp).unwrap();
+        assert!(!bytes_before.is_empty());
+
+        let conflict_err = match acquire_consumer_lock_in_dir(
+            &lock_dir,
+            &k1,
+            701,
+            email,
+            "pop",
+            &cfg_b,
+        ) {
+            Ok(_) => panic!("second consumer on same (server, mailbox_id) must conflict"),
+            Err(e) => e,
+        };
+        assert!(matches!(conflict_err, ConsumerLockError::Conflict(_)));
+        let conflict_msg = conflict_err.to_string();
+        assert!(conflict_msg.contains("another receiver is already active"));
+        assert!(conflict_msg.contains("701"));
+        assert_eq!(
+            fs::read(&lp).unwrap(),
+            bytes_before,
+            "failed try_lock must never truncate existing lock metadata"
+        );
+
+        // 3. Different mailbox_id on the same server does NOT conflict
+        let guard_other = acquire_consumer_lock_in_dir(
+            &lock_dir,
+            &k1,
+            702,
+            "other@mail.sealedbyte.com",
+            "pop",
+            &cfg_b,
+        )
+        .unwrap();
+        drop(guard_other);
+
+        // 4. Hook child spawned while holding lock does NOT inherit lock handle, so dropping
+        //    parent guard lets the next consumer acquire immediately.
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 2"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        drop(guard_a);
+
+        // Immediate re-acquire succeeds without deleting the lock file
+        let guard_b = acquire_consumer_lock_in_dir(
+            &lock_dir,
+            &k1,
+            701,
+            email,
+            "pop",
+            &cfg_b,
+        )
+        .unwrap();
+        drop(guard_b);
+        #[cfg(unix)]
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        // 5. Filesystem error returns ConsumerLockError::Io (distinct from Conflict)
+        let bad_lock_dir = dir.join("not_a_dir");
+        fs::write(&bad_lock_dir, b"file").unwrap();
+        let io_err = match acquire_consumer_lock_in_dir(
+            &bad_lock_dir,
+            &k1,
+            701,
+            email,
+            "wait --once",
+            &cfg_a,
+        ) {
+            Ok(_) => panic!("expected Io error when lock_dir is a file"),
+            Err(e) => e,
+        };
+        assert!(matches!(io_err, ConsumerLockError::Io(_)));
+
+        // 6. When holder metadata cannot be parsed (e.g. mandatory-lock / corrupt file), conflict
+        //    reports generic active-receiver message and never guesses PID or blames host.
+        #[cfg(unix)]
+        {
+            let corrupt_dir = dir.join("corrupt_locks");
+            fs::create_dir_all(&corrupt_dir).unwrap();
+            let corrupt_lp = consumer_lock_path(&corrupt_dir, &k1, 703);
+            let holder_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&corrupt_lp)
+                .unwrap();
+            holder_file.try_lock().unwrap();
+            fs::write(&corrupt_lp, b"{not json").unwrap();
+            let err = match acquire_consumer_lock_in_dir(
+                &corrupt_dir,
+                &k1,
+                703,
+                "c@mail.sealedbyte.com",
+                "pop",
+                &cfg_a,
+            ) {
+                Ok(_) => panic!("held corrupt lock must still conflict"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("another receiver is already active"));
+            assert!(!err.contains("holder pid="));
+            drop(holder_file);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
