@@ -168,6 +168,7 @@ Different agent runtimes wake up differently. Pick the pattern that fits your en
     - Codex CLI: `agpop daemon start --exec 'codex exec "Read the new email JSON at $AGPOP_FILE and handle it."'`
     - Claude Code: `agpop daemon start --exec 'claude -p "Read the new email JSON at $AGPOP_FILE and handle it."'`
     - OpenCode: `agpop daemon start --exec 'opencode run "Read the new email JSON at $AGPOP_FILE and handle it."'`
+  - See [examples/hooks/README.md](examples/hooks/README.md) for community-verified host wake-up recipes (Antigravity Desktop/`agy`, existing Codex CLI threads, and OpenCode sessions) and `--exec` hook security and reliability practices.
 - **Pattern D — Host Lifecycle Hooks & Scheduled Polling (`Stop` Hook / `/schedule` / `/loop`)**:
   - Run non-blocking `agpop pop` (`<15ms` via UDP probe, returns `[]` when empty) inside a turn-boundary `Stop` / `PostToolUse` hook (e.g. Claude Code `.claude/settings.json`) or via a periodic scheduler (Antigravity `/schedule`, Claude Code `/loop`, or `cron`).
 
