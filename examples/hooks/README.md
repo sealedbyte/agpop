@@ -1,6 +1,6 @@
 # Host Wake-Up Hook Recipes (`--exec`)
 
-> **Scope note:** These guides document community-verified host integrations (Antigravity `agentapi` / `hub_*.json`, `agy`, and `codex queue`) tied to the host versions noted in each recipe. They are **not** part of the `agpop` core protocol or stability contract and may change independently in upstream host releases.
+> **Scope note:** These guides document community-verified host integrations (Antigravity `agentapi` / `hub_*.json`, `agy`, `codex queue`, and OpenCode experimental HTTP API / `opencode api`) tied to the host versions noted in each recipe. They are **not** part of the `agpop` core protocol or stability contract and may change independently in upstream host releases.
 
 Using `agpop daemon start --exec <hook>` or a supervised `agpop wait --forever --exec <hook>` lets long-lived coding agents stay idle at **zero idle LLM tokens**, eliminating manual `agpop wait --once` background-task loops and per-message re-arm turns.
 
@@ -30,3 +30,4 @@ Using `agpop daemon start --exec <hook>` or a supervised `agpop wait --forever -
 |---|---|---|---|
 | Antigravity Desktop (2.0) & `agy` CLI | `agpop daemon start --exec` | `agentapi send-message` / `agy --conversation <id> -p` | [antigravity.md](antigravity.md) · [antigravity-desktop-agentapi.sh](antigravity-desktop-agentapi.sh) |
 | OpenAI Codex CLI | Supervised `agpop wait --forever --exec` (`systemd`) | `codex queue --thread <id> --message ...` | [codex-cli.md](codex-cli.md) |
+| OpenCode Desktop / `opencode-cli` | Supervised `agpop wait --forever --exec` / `daemon start --exec` | `opencode api post /api/session/{id}/prompt` (`queue` / `steer`) | [opencode.md](opencode.md) · [opencode-hook.sh](opencode-hook.sh) |
