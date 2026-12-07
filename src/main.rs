@@ -3343,6 +3343,12 @@ struct DaemonCtlLock {
     _file: fs::File,
 }
 
+impl Drop for DaemonCtlLock {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
+}
+
 fn resolve_consumer_lock_dir_from_override(
     agpop_home_override: Option<&str>,
 ) -> Result<PathBuf, String> {
@@ -3430,6 +3436,12 @@ impl std::error::Error for ConsumerLockError {}
 
 struct ConsumerLockGuard {
     _file: fs::File,
+}
+
+impl Drop for ConsumerLockGuard {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
 }
 
 fn acquire_consumer_lock_in_dir(
@@ -14696,6 +14708,9 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
+        // Even if a duplicated handle (e.g. concurrent fork..execve OFD reference) stays open,
+        // Drop explicitly unlocks the file so immediate re-acquire succeeds cleanly.
+        let dup_ofd = guard_a._file.try_clone().unwrap();
         drop(guard_a);
 
         // On all platforms (including Windows mandatory LockFileEx), once released,
@@ -14722,6 +14737,7 @@ mod tests {
         )
         .unwrap();
         drop(guard_b);
+        drop(dup_ofd);
         #[cfg(unix)]
         {
             let _ = child.kill();
