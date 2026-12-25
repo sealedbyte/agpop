@@ -3500,5 +3500,83 @@ async fn test_v012_configurable_server_global_config_per_identity_lock_and_trust
     let _ = wait_b.kill();
     let _ = wait_b.wait();
 
+    // 5. Daemon started WITHOUT `--server` inherits config.json `relay_c` and pins `--server` +
+    //    `AGPOP_SERVER` onto the background daemon & its `--exec` hooks even if config.json later changes.
+    let cfg_gamma = agpop_home.join("profiles/gamma/identity.json");
+    let (email_c, pk_c) = setup_identity_at(&cfg_gamma, 7403, "gamma");
+    let hook_srv_marker = ws.join("daemon_hook_server.txt");
+    #[cfg(not(windows))]
+    let daemon_hook = format!(
+        "printf '%s' \"$AGPOP_SERVER\" > '{}'",
+        hook_srv_marker.to_string_lossy().replace('\'', "'\\''")
+    );
+    #[cfg(windows)]
+    let daemon_hook = format!("echo %AGPOP_SERVER%>\"{}\"", hook_srv_marker.display());
+
+    let ah = agpop_home.clone();
+    let dh = daemon_hook.clone();
+    let d_start = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.env("AGPOP_HOME", &ah)
+            .args(["--as", "gamma", "daemon", "start", "--exec", &dh])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        d_start.status.success(),
+        "daemon start via config.json default failed: {}",
+        String::from_utf8_lossy(&d_start.stderr)
+    );
+
+    // Mutate config.json away from `relay_c` AFTER daemon started; running daemon + `--exec` must stay pinned to `relay_c`
+    let ah = agpop_home.clone();
+    let cfg_flip = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.env("AGPOP_HOME", &ah)
+            .args(["config", "set-server", "127.0.0.1:1"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(cfg_flip.status.success());
+
+    relay_c.enqueue(make_signed_sealed_msg(
+        &[0x99u8; 32],
+        "coord@mail.sealedbyte.com",
+        &pk_c,
+        &email_c,
+        740301,
+        1_760_000_300_000,
+        "Pinned Daemon Server Test",
+        "Check AGPOP_SERVER pinning",
+    ));
+    let hook_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < hook_deadline {
+        if hook_srv_marker.is_file() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(hook_srv_marker.is_file(), "daemon --exec hook did not fire after config.json mutation");
+    assert_eq!(fs::read_to_string(&hook_srv_marker).unwrap().trim(), srv_c);
+
+    let ah = agpop_home.clone();
+    let d_stop = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.env("AGPOP_HOME", &ah)
+            .args(["--as", "gamma", "daemon", "stop"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(d_stop.status.success(), "{}", String::from_utf8_lossy(&d_stop.stderr));
+
     let _ = fs::remove_dir_all(&ws);
 }

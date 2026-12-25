@@ -322,7 +322,13 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "wait" | "daemon" => {
             if subcmd == "daemon" {
                 if let Some(d_act) = positionals.first().map(String::as_str) {
-                    cmd_daemon_ctl(server_addr, &config_path, d_act, &args)?;
+                    cmd_daemon_ctl_with_server(
+                        server_addr,
+                        Some(server_str.as_str()),
+                        &config_path,
+                        d_act,
+                        &args,
+                    )?;
                     return Ok(());
                 }
             }
@@ -2730,7 +2736,7 @@ where
     let positionals = validate_subcommand_args(subcmd, args)?;
     let preflight = preflight_local_context(subcmd, &positionals, args)?;
 
-    let (global_cfg, _) = load_global_client_config_best_effort();
+    let global_cfg = load_global_client_config_for_runtime()?;
     let is_forced_init = subcmd == "init" && args.iter().any(|a| a == "--force");
     let identity_server = if matches!(subcmd, "auth" | "profile" | "config") || is_forced_init {
         None
@@ -3213,11 +3219,16 @@ async fn cmd_init_with_card_with_server(
         fresh_with_mode(prefix)
     };
 
-    if api_key.is_some() {
+    let mut dirty_pending = false;
+    if api_key.is_some() && ident.reg_auth_mode.as_deref() != Some("api_key") {
         ident.reg_auth_mode = Some("api_key".to_string());
+        dirty_pending = true;
     }
     if ident.server.is_none() {
-        ident.server = clean_bound_server.clone();
+        if let Some(ref srv) = clean_bound_server {
+            ident.server = Some(srv.clone());
+            dirty_pending = true;
+        }
     }
 
     if (team_only || has_team_card)
@@ -3233,12 +3244,14 @@ async fn cmd_init_with_card_with_server(
         );
     }
 
-    if team_only {
+    if team_only && ident.pending_team_only != Some(true) {
         ident.pending_team_only = Some(true);
+        dirty_pending = true;
     }
     if has_team_card {
         ident.pending_team_card = Some(merged_card);
         ident.pending_team_role = None;
+        dirty_pending = true;
     }
 
     // If an unclaimed identity has no active ticket and its registration mode is not explicitly
@@ -3315,6 +3328,8 @@ async fn cmd_init_with_card_with_server(
             }
             return Err(format!("register failed ({code}): {body}").into());
         }
+    } else if dirty_pending {
+        save_identity(config_path, &ident)?;
     }
 
     let claimed_res =
@@ -4036,24 +4051,11 @@ fn resolve_global_config_path() -> Result<PathBuf, String> {
     Ok(resolve_agpop_home_root_from_override(custom.as_deref())?.join("config.json"))
 }
 
-fn load_global_client_config_strict_from_path(path: &Path) -> Result<GlobalClientConfig, String> {
-    if let Some(parent) = path.parent() {
-        reject_symlink_if_exists(parent, "agpop home directory")?;
-    }
-    reject_symlink_if_exists(path, "global config.json")?;
-    let raw = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(GlobalClientConfig::default());
-        }
-        Err(e) => {
-            return Err(format!(
-                "failed to read global config '{}': {e}",
-                path.display()
-            ));
-        }
-    };
-    let mut cfg: GlobalClientConfig = serde_json::from_str(&raw).map_err(|e| {
+fn parse_and_validate_global_client_config(
+    raw: &str,
+    path: &Path,
+) -> Result<GlobalClientConfig, String> {
+    let mut cfg: GlobalClientConfig = serde_json::from_str(raw).map_err(|e| {
         format!(
             "corrupted global config '{}': {e}",
             path.display()
@@ -4083,14 +4085,59 @@ fn load_global_client_config_strict_from_path(path: &Path) -> Result<GlobalClien
     Ok(cfg)
 }
 
-fn load_global_client_config_best_effort() -> (GlobalClientConfig, Option<PathBuf>) {
-    let Ok(path) = resolve_global_config_path() else {
-        return (GlobalClientConfig::default(), None);
-    };
-    match load_global_client_config_strict_from_path(&path) {
-        Ok(cfg) => (cfg, Some(path)),
-        Err(_) => (GlobalClientConfig::default(), Some(path)),
+fn load_global_client_config_strict_from_path(path: &Path) -> Result<GlobalClientConfig, String> {
+    if let Some(parent) = path.parent() {
+        reject_symlink_if_exists(parent, "agpop home directory")?;
     }
+    reject_symlink_if_exists(path, "global config.json")?;
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(GlobalClientConfig::default());
+        }
+        Err(e) => {
+            return Err(format!(
+                "failed to read global config '{}': {e}",
+                path.display()
+            ));
+        }
+    };
+    parse_and_validate_global_client_config(&raw, path)
+}
+
+fn load_global_client_config_for_runtime() -> Result<GlobalClientConfig, String> {
+    let custom_home = non_empty_env_var("AGPOP_HOME")?;
+    let home = if let Some(ref custom) = custom_home {
+        resolve_agpop_home_root_from_override(Some(custom.as_str()))?
+    } else {
+        match resolve_agpop_home_root_from_override(None) {
+            Ok(h) => h,
+            Err(_) => return Ok(GlobalClientConfig::default()),
+        }
+    };
+    let path = home.join("config.json");
+    if let Some(parent) = path.parent() {
+        reject_symlink_if_exists(parent, "agpop home directory")?;
+    }
+    reject_symlink_if_exists(&path, "global config.json")?;
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(GlobalClientConfig::default());
+        }
+        Err(e) => {
+            return Err(format!(
+                "failed to read global config '{}': {e}",
+                path.display()
+            ));
+        }
+    };
+    parse_and_validate_global_client_config(&raw, &path)
 }
 
 fn save_global_client_config(path: &Path, cfg: &GlobalClientConfig) -> Result<(), String> {
@@ -4585,8 +4632,11 @@ fn cmd_profile(
             let (lock_srv_str, lock_srv_addr) = if act == "set-server" && ident.server.is_none() {
                 let fallback_old = std::env::var("AGPOP_SERVER")
                     .ok()
-                    .and_then(|s| normalize_server_spec(&s).ok())
-                    .or_else(|| load_global_client_config_best_effort().0.default_server)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| normalize_server_spec(&s))
+                    .transpose()?
+                    .or(load_global_client_config_for_runtime()?.default_server)
                     .unwrap_or_else(|| DEFAULT_SERVER.to_string());
                 let fallback_old_addr =
                     resolve_local_only_socket_addr(&fallback_old).unwrap_or(server_addr);
@@ -9034,8 +9084,19 @@ fn clear_std_handle_inheritance() {
     }
 }
 
+#[cfg(test)]
 fn cmd_daemon_ctl(
-    _server_addr: SocketAddr,
+    server_addr: SocketAddr,
+    config_path: &Path,
+    action: &str,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    cmd_daemon_ctl_with_server(server_addr, None, config_path, action, args)
+}
+
+fn cmd_daemon_ctl_with_server(
+    server_addr: SocketAddr,
+    server_str: Option<&str>,
     config_path: &Path,
     action: &str,
     args: &[String],
@@ -9212,9 +9273,13 @@ fn cmd_daemon_ctl(
                 .env("AGPOP_CONFIG", &canon_cfg_str)
                 .env("AGPOP_IDENTITY", &own_email_norm);
 
-            if let Some(srv) = flag_val(args, "--server") {
-                cmd.arg("--server").arg(srv);
-            }
+            let effective_server = server_str
+                .map(String::from)
+                .or_else(|| flag_val(args, "--server"))
+                .unwrap_or_else(|| server_addr.to_string());
+            cmd.arg("--server")
+                .arg(&effective_server)
+                .env("AGPOP_SERVER", &effective_server);
             if let Some(wh) = flag_val(args, "--webhook-url")
                 .or_else(|| flag_val(args, "--callback-url"))
             {
@@ -10344,7 +10409,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn test_udp_probe_status_3_fallback_and_explicit_http_error_handling() {
+        let _env_lock = PREFLIGHT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         use tokio::net::TcpListener;
 
         // 1. Direct unit verification of `classify_udp_probe_response`
@@ -10496,7 +10563,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn test_bounded_notification_nul_sanitization_absolute_agpop_file_and_exec_hook_errors() {
+        let _env_lock = PREFLIGHT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         use tokio::net::TcpListener;
 
         let dir = std::env::temp_dir().join(format!("agpop_hook_bounds_{}", OsRng.next_u64()));
@@ -10851,7 +10920,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn test_cross_domain_e2ee_mail_to_pop_and_sovereign_roundtrip() {
+        let _env_lock = PREFLIGHT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "agpop_cross_dom_test_{}_{}",
             std::process::id(),
@@ -12386,7 +12457,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn test_armed_presence_wait_once_daemon_guard_and_pid_lock() {
+        let _env_lock = PREFLIGHT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "agpop_armed_wait_test_{}_{}",
             std::process::id(),
@@ -14663,7 +14736,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn test_pop_cooldown_errors_and_unseal_or_rejection_diagnostics() {
+        let _env_lock = PREFLIGHT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -17082,6 +17157,128 @@ mod tests {
         .to_string();
         assert!(ss_blocked.contains("active receiver"), "unexpected: {ss_blocked}");
         drop(live_guard);
+
+        // 6. Fail-closed runtime `config.json` validation & relative AGPOP_HOME rejection,
+        //    plus graceful PermissionDenied fallback when non-root.
+        let cfg_file = agpop_home.join("config.json");
+        for (bad_label, bad_content) in [
+            ("corrupt_json", b"{not json".as_slice()),
+            ("bad_schema", br#"{"schema_version":99}"#.as_slice()),
+            ("bad_server", br#"{"schema_version":1,"default_server":"bad/path"}"#.as_slice()),
+            ("bad_root", br#"{"schema_version":1,"trusted_roots":["localhost"]}"#.as_slice()),
+        ] {
+            fs::write(&cfg_file, bad_content).unwrap();
+            assert!(
+                resolve_cli_execution_context_with_resolver(
+                    "pop",
+                    &["agpop".into(), "pop".into(), "--as".into(), "alpha".into()],
+                    |_, _| async move { Ok("127.0.0.1:443".parse().unwrap()) },
+                )
+                .await
+                .is_err(),
+                "expected fail-closed on {bad_label}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_file(&cfg_file);
+            std::os::unix::fs::symlink(ws.join("elsewhere.json"), &cfg_file).unwrap();
+            assert!(
+                resolve_cli_execution_context_with_resolver(
+                    "pop",
+                    &["agpop".into(), "pop".into(), "--as".into(), "alpha".into()],
+                    |_, _| async move { Ok("127.0.0.1:443".parse().unwrap()) },
+                )
+                .await
+                .is_err(),
+                "symlink config.json must fail closed"
+            );
+            let _ = fs::remove_file(&cfg_file);
+
+            // Unreadable 0o000 config.json simulates sandbox PermissionDenied (skip assert under uid=0)
+            fs::write(&cfg_file, br#"{"schema_version":1,"default_server":"mail.other.com:443"}"#).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cfg_file, fs::Permissions::from_mode(0o000)).unwrap();
+            let runtime_res = load_global_client_config_for_runtime();
+            fs::set_permissions(&cfg_file, fs::Permissions::from_mode(0o600)).unwrap();
+            if fs::read_to_string(&cfg_file).is_ok() {
+                assert!(runtime_res.is_ok(), "PermissionDenied must fall back gracefully: {runtime_res:?}");
+            }
+            let _ = fs::remove_file(&cfg_file);
+        }
+        _guard.set("AGPOP_HOME", ".relative-agpop-home");
+        assert!(
+            resolve_cli_execution_context_with_resolver(
+                "pop",
+                &["agpop".into(), "pop".into(), "--as".into(), "alpha".into()],
+                |_, _| async move { Ok("127.0.0.1:443".parse().unwrap()) },
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("absolute"),
+            "relative AGPOP_HOME must fail closed"
+        );
+        _guard.set("AGPOP_HOME", agpop_home.to_str().unwrap());
+
+        // 7. Resuming unclaimed pending ticket via `init` persists `server` before `load_and_auto_claim`
+        let resume_cfg = ws.join("resume_pending/.agpop/identity.json");
+        let mut resume_ident = generate_fresh_identity("resumebot");
+        resume_ident.ticket = Some("tk-resume-v012".to_string());
+        resume_ident.reg_auth_mode = Some("anonymous".to_string());
+        resume_ident.server = None;
+        save_identity(&resume_cfg, &resume_ident).unwrap();
+
+        let claim_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let claim_addr = claim_tcp.local_addr().unwrap();
+        let claim_srv_task = tokio::spawn(async move {
+            let (mut sock, _) = claim_tcp.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = sock.read(&mut req_buf).await;
+            let body = serde_json::json!({
+                "status": "ready",
+                "id": 9201u64,
+                "email": "resumebot-r1v2@mail.sealedbyte.com",
+                "token": "tok_resumed_9201",
+                "tier": Tier::Free,
+                "limits": TierLimits {
+                    max_whitelist: 10,
+                    max_msg_bytes: 65536,
+                    msg_ttl_secs: 300,
+                    max_queue_len: 10,
+                    poll_cooldown_ms: 1000,
+                    send_cooldown_ms: 5000,
+                    ext_reply_cooldown_ms: 60000,
+                    account_ttl_secs: 604800,
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let bound_claim_srv = format!("127.0.0.1:{}", claim_addr.port());
+        cmd_init_with_card_with_server(
+            claim_addr,
+            &resume_cfg,
+            "resumebot",
+            true,
+            false,
+            None,
+            None,
+            false,
+            None,
+            None,
+            Some(&bound_claim_srv),
+        )
+        .await
+        .unwrap();
+        claim_srv_task.await.unwrap();
+        let claimed_after = read_identity_readonly(&resume_cfg).unwrap();
+        assert_eq!(claimed_after.id, Some(9201));
+        assert_eq!(claimed_after.server.as_deref(), Some(bound_claim_srv.as_str()));
 
         let _ = fs::remove_dir_all(&ws);
     }
