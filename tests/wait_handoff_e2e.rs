@@ -3155,5 +3155,184 @@ async fn test_v011_explicit_identity_profiles_exec_daemon_and_archived_lifecycle
     assert!(!unlink_alpha.status.success());
     assert!(String::from_utf8_lossy(&unlink_alpha.stderr).contains("managed profile"));
 
+    // 6. Live `wait` over `localhost:<port>` matches lock key in `profile list` & `profile archive`,
+    //    and `status` on an archived identity with pending ticket/team metadata performs zero network/disk writes.
+    let ah = agpop_home.clone();
+    let cb = cfg_beta.clone();
+    let sc = shared_cwd.clone();
+    let relink_out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&sc)
+            .env("AGPOP_HOME", &ah)
+            .args(["profile", "link", "beta", "--config", cb.to_str().unwrap()])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(relink_out.status.success());
+
+    let localhost_ep = format!("localhost:{}", relay_beta.addr.port());
+    let mut wait_cmd = Command::new(bin);
+    clear_agpop_env(&mut wait_cmd);
+    let mut wait_child = wait_cmd
+        .current_dir(&shared_cwd)
+        .env("AGPOP_HOME", &agpop_home)
+        .args(["--as", "beta", "wait", "--timeout", "30", "--server", &localhost_ep])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut saw_watching = false;
+    while tokio::time::Instant::now() < lock_deadline {
+        if let Some(st) = wait_child.try_wait().unwrap() {
+            panic!("localhost wait child exited unexpectedly: {st}");
+        }
+        let ah = agpop_home.clone();
+        let sc = shared_cwd.clone();
+        let ep = localhost_ep.clone();
+        let list_out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.current_dir(&sc)
+                .env("AGPOP_HOME", &ah)
+                .args(["profile", "list", "--server", &ep])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        if list_out.status.success() {
+            let j: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+            if j["profiles"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|r| r["name"] == "beta"))
+                .is_some_and(|r| r["status"] == "watching")
+            {
+                saw_watching = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_watching,
+        "profile list --server {localhost_ep} must detect live localhost wait"
+    );
+
+    let ah = agpop_home.clone();
+    let sc = shared_cwd.clone();
+    let ep = localhost_ep.clone();
+    let arch_loc_blocked = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&sc)
+            .env("AGPOP_HOME", &ah)
+            .args(["profile", "archive", "beta", "--server", &ep])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!arch_loc_blocked.status.success());
+    assert!(String::from_utf8_lossy(&arch_loc_blocked.stderr).contains("active receiver"));
+
+    let _ = wait_child.kill();
+    let _ = wait_child.wait();
+
+    // Archive beta, inject pending_team_role + ticket, verify `status` makes 0 HTTP hits and 0 file changes
+    let ah = agpop_home.clone();
+    let sc = shared_cwd.clone();
+    let arch_beta2 = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&sc)
+            .env("AGPOP_HOME", &ah)
+            .args(["profile", "archive", "beta"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(arch_beta2.status.success());
+
+    let mut beta_raw_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cfg_beta).unwrap()).unwrap();
+    beta_raw_val["ticket"] = serde_json::Value::String("tk-should-not-claim".to_string());
+    beta_raw_val["pending_team_role"] = serde_json::Value::String("ShouldNotClaim".to_string());
+    fs::write(&cfg_beta, serde_json::to_vec_pretty(&beta_raw_val).unwrap()).unwrap();
+    let beta_bytes_before = fs::read(&cfg_beta).unwrap();
+
+    let spy_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let spy_addr = spy_tcp.local_addr().unwrap();
+    let spy_hits = Arc::new(AtomicUsize::new(0));
+    let spy_hits_bg = spy_hits.clone();
+    let spy_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = spy_tcp.accept().await {
+            spy_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = s
+                .write_all(b"HTTP/1.1 500 Unexpected\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+
+    let ah = agpop_home.clone();
+    let sc = shared_cwd.clone();
+    let spy_str = spy_addr.to_string();
+    let status_out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&sc)
+            .env("AGPOP_HOME", &ah)
+            .args(["--as", "beta", "status", "--server", &spy_str])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    spy_task.abort();
+    assert!(
+        status_out.status.success(),
+        "archived status failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let st_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(st_json["archived"], true);
+    assert_eq!(spy_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(fs::read(&cfg_beta).unwrap(), beta_bytes_before);
+
+    // Subprocess isolation check: `profile link`, `unarchive`, `unlink` never create `<AGPOP_HOME>/locks`
+    let fresh_home = ws.join("fresh_no_locks_home");
+    for sub in [
+        vec![
+            "profile".to_string(),
+            "link".to_string(),
+            "fresh_b".to_string(),
+            "--config".to_string(),
+            cfg_beta.to_str().unwrap().to_string(),
+        ],
+        vec!["profile".into(), "unarchive".into(), "fresh_b".into()],
+        vec!["profile".into(), "unlink".into(), "fresh_b".into()],
+    ] {
+        let fh = fresh_home.clone();
+        let sc = shared_cwd.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.current_dir(&sc).env("AGPOP_HOME", &fh).args(sub).output().unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert!(
+        !fresh_home.join("locks").exists(),
+        "link/unarchive/unlink must not touch or create locks/"
+    );
+
     let _ = fs::remove_dir_all(&ws);
 }

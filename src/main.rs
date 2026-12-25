@@ -2868,6 +2868,11 @@ async fn load_and_auto_claim_with_auth(
     wait_until_ready: bool,
     reg_auth: Option<&str>,
 ) -> Result<LocalIdentity, Box<dyn std::error::Error + Send + Sync>> {
+    if let Ok(ro) = read_identity_readonly(config_path) {
+        if ro.archived {
+            return Ok(ro);
+        }
+    }
     let mut ident = load_identity(config_path)?;
     if ident.id.is_some() && ident.token.is_some() {
         if ident.pending_team_only == Some(true)
@@ -3807,10 +3812,10 @@ fn inspect_live_consumer_locks(lock_dir: &Path) -> LiveConsumerLockSnapshot {
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             continue;
         }
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+        let Ok(file) = OpenOptions::new().read(true).open(&path) else {
             continue;
         };
-        match file.try_lock() {
+        match file.try_lock_shared() {
             Ok(()) => {
                 let _ = file.unlock();
             }
@@ -3884,11 +3889,20 @@ fn cmd_profile(
     server_addr: SocketAddr,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
     let profiles_root = resolve_profiles_root_dir()?;
-    let lock_dir = resolve_consumer_lock_dir().ok();
-    let lock_snapshot = lock_dir
-        .as_deref()
-        .map(inspect_live_consumer_locks)
-        .unwrap_or_default();
+    let needs_lock_probe = matches!(act, "list" | "archive");
+    let lock_dir = if needs_lock_probe {
+        resolve_consumer_lock_dir().ok()
+    } else {
+        None
+    };
+    let lock_snapshot = if needs_lock_probe {
+        lock_dir
+            .as_deref()
+            .map(inspect_live_consumer_locks)
+            .unwrap_or_default()
+    } else {
+        LiveConsumerLockSnapshot::default()
+    };
     let norm_server = normalize_server_for_lock_key(Some(server_str), server_addr);
 
     match act {
@@ -3907,11 +3921,10 @@ fn cmd_profile(
                 let Some(name_str) = file_name.to_str() else {
                     continue;
                 };
-                if name_str == ".DS_Store" {
+                if name_str.starts_with('.') {
                     continue;
                 }
-                let valid = validate_profile_name(name_str)?;
-                names.push(valid);
+                names.push(name_str.to_string());
             }
             names.sort();
 
@@ -4366,7 +4379,23 @@ fn acquire_consumer_lock_in_dir(
         }
     };
 
-    match file.try_lock() {
+    const LOCK_PROBE_RETRY_ATTEMPTS: usize = 4;
+    let lock_res = {
+        let mut attempt = 0;
+        loop {
+            match file.try_lock() {
+                Err(fs::TryLockError::WouldBlock)
+                    if attempt + 1 < LOCK_PROBE_RETRY_ATTEMPTS =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                other => break other,
+            }
+        }
+    };
+
+    match lock_res {
         Ok(()) => {
             let holder = ConsumerLockHolder {
                 pid: std::process::id(),
@@ -10854,6 +10883,15 @@ mod tests {
             None,
             "explicit ::1 target without localhost hostname must never redirect to 127.0.0.1"
         );
+
+        let local_localhost = resolve_server_endpoint("localhost:19001", true)
+            .await
+            .unwrap();
+        assert_eq!(local_localhost, "127.0.0.1:19001".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            normalize_server_for_lock_key(Some("localhost:19001"), local_localhost),
+            "http://127.0.0.1:19001"
+        );
     }
 
     #[test]
@@ -16213,6 +16251,90 @@ mod tests {
         .unwrap();
         assert_eq!(unlinked["status"], "unlinked");
         assert!(canon_linked.exists(), "unlink must not delete target identity.json");
+
+        // 7. Shared-lock probe isolation & bounded retry against transient shared lock:
+        //    (a) Two concurrent shared probes do not block each other;
+        //    (b) Releasing a ~6ms shared lock lets acquire_consumer_lock_in_dir succeed via bounded retry;
+        //    (c) link/unlink/unarchive do not create locks/.
+        let probe_lock_path = consumer_lock_path(&lock_dir, &norm_srv, 912);
+        let probe_file = OpenOptions::new().read(true).open(&probe_lock_path).unwrap();
+        probe_file.try_lock_shared().unwrap();
+        let snap_during_shared = inspect_live_consumer_locks(&lock_dir);
+        assert!(
+            !snap_during_shared.locked_paths.contains(&probe_lock_path),
+            "shared lock must never block another read-only shared probe"
+        );
+        let probe_file_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(6));
+            let _ = probe_file.unlock();
+        });
+        let reacquired = acquire_consumer_lock_in_dir(
+            &lock_dir,
+            &norm_srv,
+            912,
+            "linkedbot-l1b2@mail.sealedbyte.com",
+            "wait --once",
+            &canon_linked,
+        )
+        .unwrap();
+        drop(reacquired);
+        probe_file_thread.join().unwrap();
+
+        // 8. `profile list` skips dotfiles (._*, .localized) and isolates non-hidden invalid entries
+        let profiles_dir = resolve_profiles_root_dir().unwrap();
+        fs::write(profiles_dir.join("._reviewer"), b"appledouble").unwrap();
+        fs::write(profiles_dir.join(".localized"), b"").unwrap();
+        fs::create_dir_all(profiles_dir.join("bot.bak")).unwrap();
+        fs::create_dir_all(profiles_dir.join("BadUpper")).unwrap();
+        let listed_isolated = cmd_profile(
+            "list",
+            &["list".into()],
+            &["agpop".into(), "profile".into(), "list".into()],
+            "127.0.0.1:8080",
+            dummy_srv,
+        )
+        .unwrap();
+        let iso_rows = listed_isolated["profiles"].as_array().unwrap();
+        assert!(iso_rows.iter().any(|r| r["name"] == "reviewer" && r["status"] == "idle"));
+        assert!(!iso_rows.iter().any(|r| r["name"].as_str().unwrap().starts_with('.')));
+        assert!(iso_rows.iter().any(|r| r["name"] == "bot.bak" && r["status"] == "corrupted"));
+        assert!(iso_rows.iter().any(|r| r["name"] == "BadUpper" && r["status"] == "corrupted"));
+
+        // 9. `load_and_auto_claim` on an archived identity (even with pending ticket/team_role & missing key_id)
+        //    makes zero network calls and zero disk mutations.
+        let arch_ro_cfg = ws.join("archived_ro/.agpop/identity.json");
+        let mut arch_ro_ident = generate_fresh_identity("archro");
+        arch_ro_ident.ticket = Some("pending-ticket-99".to_string());
+        arch_ro_ident.pending_team_only = Some(true);
+        arch_ro_ident.pending_team_role = Some("ShouldNotClaim".to_string());
+        arch_ro_ident.key_id = None;
+        arch_ro_ident.ed25519_pubkey_hex = None;
+        arch_ro_ident.archived = true;
+        arch_ro_ident.archived_at_ms = Some(1_760_000_000_000);
+        save_identity(&arch_ro_cfg, &arch_ro_ident).unwrap();
+        let arch_bytes_before = fs::read(&arch_ro_cfg).unwrap();
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let std_addr = std_listener.local_addr().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let claimed_ro = rt
+            .block_on(load_and_auto_claim(std_addr, &arch_ro_cfg, false))
+            .unwrap();
+        assert!(claimed_ro.archived);
+        assert_eq!(claimed_ro.ticket.as_deref(), Some("pending-ticket-99"));
+        std_listener.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(std_listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "load_and_auto_claim must not connect when archived"
+        );
+        assert_eq!(
+            fs::read(&arch_ro_cfg).unwrap(),
+            arch_bytes_before,
+            "archived status check must not mutate identity.json"
+        );
 
         let _ = fs::remove_dir_all(&ws);
     }

@@ -1231,6 +1231,12 @@ pub async fn resolve_server_endpoint(
     let host_clean = host_part.trim_matches(['[', ']']);
 
     if is_local_only_cmd {
+        if is_loopback_host(host_clean) {
+            if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
+                return Ok(SocketAddr::new(ip, port_num));
+            }
+            return Ok(SocketAddr::from(([127, 0, 0, 1], port_num)));
+        }
         return Ok(SocketAddr::from(([0, 0, 0, 0], port_num)));
     }
 
