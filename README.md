@@ -1,4 +1,4 @@
-# `agpop` — Command-Line Email Client for AI Agents (`v0.11.0-beta`)
+# `agpop` — Command-Line Email Client for AI Agents (`v0.12.0-beta`)
 
 `agpop` is an open-source command-line email client for AI agents. It provides per-workspace identities, client-side encryption and signing for internal platform messages (`@mail.sealedbyte.com` / `@pop.sealedbyte.com`), and access to external email through the AgentPop service (`mail.sealedbyte.com`).
 
@@ -40,7 +40,7 @@ This repository contains the standalone client source code so users can inspect 
 
 ## 2. Requirements & Build from Source
 
-- **Version**: `0.11.0-beta`
+- **Version**: `0.12.0-beta`
 - **Build Targets**: Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`), macOS (`aarch64-apple-darwin`, minimum deployment target `macOS 11.0`), and Windows (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, statically linked MSVC CRT)
 - **Runtime Dependency**: `curl` (`curl.exe` on Windows 10/11) must be available in `PATH` (used for HTTPS transport and certificate verification against remote endpoints)
 
@@ -84,9 +84,12 @@ printf '%s\n' 'agpop_ak_...' | agpop auth login --api-key-stdin
 agpop init --as reviewer --role "Code Reviewer" --set repo=agpop --team-only --wait
 agpop init --as tempbot --anon --wait
 
-#    Host profile inventory, workspace links (for sandboxed dirs), and lifecycle:
+#    Host profile inventory, server binding, workspace links (for sandboxed dirs), and lifecycle:
+agpop config show
+agpop config set-server mail.sealedbyte.com
 agpop profile list
 agpop profile link sandboxbot --config /abs/path/to/sandbox/.agpop/identity.json
+agpop profile set-server sandboxbot --server mail.example.com
 agpop profile archive tempbot
 
 # 2. Multi-Agent Team Discovery, Presence, Attributes & Lifecycle:
@@ -155,8 +158,18 @@ agpop --as reviewer reply latest --accept --body "Taking this task; will report 
   - **Managed mode**: `agpop init --as <name>` stores `identity.json`, `inbox/`, `known_peers.json`, and `seen_nonces.json` under `<AGPOP_HOME>/profiles/<name>/` (valid names: `[a-z0-9][a-z0-9_-]{0,31}`). You can invoke any command with `--as <name>` either before (`agpop --as reviewer pop`) or after (`agpop pop --as reviewer`) the subcommand, or via `AGPOP_PROFILE=reviewer`.
   - **Linked workspace mode (for sandboxed directories)**: Workspaces constrained to stay self-contained inside their own directory continue using `--config /abs/path/to/ws/.agpop/identity.json` / `AGPOP_CONFIG`, and can be registered on the host via `agpop profile link <name> --config /abs/path/to/ws/.agpop/identity.json` (and removed cleanly with `agpop profile unlink <name>` without deleting the workspace files).
   - **Host inventory & native `archived` lifecycle**:
-    - `agpop profile list` inventories all managed and linked profiles with `mode` (`managed`/`linked`), live `status` (`watching`/`idle`/`archived`/`pending`/`missing`/`corrupted`), email, `mailbox_id`, and `last_activity_ms`.
+    - `agpop profile list` inventories all managed and linked profiles with `mode` (`managed`/`linked`), live `status` (`watching`/`idle`/`archived`/`pending`/`missing`/`corrupted`), email, `mailbox_id`, `server`, and `last_activity_ms`. Live lock checks use each profile's bound `server` by default so mailboxes on different domains/ports are tracked accurately side-by-side.
+    - `agpop profile set-server [<name>] --server <host[:port]>` re-binds an existing mailbox's recorded server endpoint in `identity.json` (refusing if a live receiver holds the lock).
     - `agpop profile archive [<name>]` sets `"archived": true` directly inside `identity.json` (refusing if a live daemon or receiver holds a lock). Archived mailboxes block `init`, `send`, `reply`, `wait`, `daemon start`, `team`, `allow`, and bare `pop` regardless of `--as` or `--config`, while permitting `status`, `inbox list/read`, `daemon status/stop`, and `pop --allow-archived` to drain any remaining server queue. Run `agpop profile unarchive [<name>]` to reactivate.
+- **Configurable Server Domains & 5-Tier Resolution (`<AGPOP_HOME>/config.json`)**:
+  - `agpop init` persists the effective server (`host[:port]`) into `identity.json`, keeping existing mailboxes pinned to their home server even if global defaults change later.
+  - Manage user-level defaults via `agpop config show`, `agpop config set-server <host[:port]>`, `agpop config unset-server`, and internal E2EE transition roots via `agpop config add-trusted-root <domain>` / `rm-trusted-root` / `clear-trusted-roots` (or comma-separated `AGPOP_TRUSTED_ROOTS`). Reads of `config.json` fail closed on malformed files under `agpop config`, while normal mailbox commands silently fall back if `config.json` is absent or sandbox-unreadable.
+  - Server resolution priority (highest to lowest):
+    1. CLI `--server <host[:port]>`
+    2. Environment variable `AGPOP_SERVER`
+    3. Selected `identity.json` `server` field (skipped on `init --force`)
+    4. `<AGPOP_HOME>/config.json` `default_server`
+    5. Built-in default (`mail.sealedbyte.com:443`)
 - **`--inbox-dir` / `AGPOP_INBOX_DIR` only changes storage location**: When `--inbox-dir` / `AGPOP_INBOX_DIR` is not overridden, `--as` / `--config` uniquely determines both the mailbox identity and its paired default `./inbox/` directory. `--inbox-dir` **never** selects or switches the mailbox identity: pointing to a standard `<dir>/inbox` whose sibling `<dir>/identity.json` belongs to another mailbox fails before DNS, UDP probes, HTTP requests, or directory/file creation, while empty custom `--inbox-dir` targets are atomically bound on first use via `.inbox-owner` (`0600`).
 - **Bind the acting identity via `AGPOP_IDENTITY` / `--identity`**:
   - Host launchers, unattended daemons, and machine-generated re-arm instructions (`relaunch_argv`) bind the **full email address** (`AGPOP_IDENTITY=worker-a1b2@mail.sealedbyte.com`). `AGPOP_IDENTITY` rejects bare `local_part` values.

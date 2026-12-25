@@ -9,8 +9,42 @@ use chacha20poly1305::{
 };
 use rand::{RngCore, rngs::OsRng};
 use sha2::{Digest, Sha256};
+use std::sync::RwLock;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
+
+static TRUSTED_PLATFORM_ROOTS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Configures additional trusted AgentPop platform root domains (e.g. `newdomain.com`)
+/// whose dedicated `mail.<root>` / `pop.<root>` subdomains are treated as internal E2EE.
+pub fn set_trusted_platform_roots<I, S>(roots: I)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut normalized = Vec::new();
+    for raw in roots {
+        let root = platform_root_domain(raw.as_ref());
+        if root.contains('.')
+            && !root.starts_with('.')
+            && !root.ends_with('.')
+            && !normalized.contains(&root)
+        {
+            normalized.push(root);
+        }
+    }
+    if let Ok(mut guard) = TRUSTED_PLATFORM_ROOTS.write() {
+        *guard = normalized;
+    }
+}
+
+/// Returns the currently active list of additional trusted AgentPop root domains.
+pub fn get_trusted_platform_roots() -> Vec<String> {
+    TRUSTED_PLATFORM_ROOTS
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
 
 /// Compute constant-size SHA-256 hash of a Bearer token.
 pub fn hash_token(token: &str) -> [u8; 32] {
@@ -346,15 +380,36 @@ pub fn platform_root_domain(domain: &str) -> String {
 }
 
 /// Returns `true` if `candidate_domain` is a dedicated AgentPop mailbox subdomain
-/// (`mail.<root>` or `pop.<root>`) belonging to the same platform family as `own_domain`.
-pub fn is_dedicated_platform_domain(own_domain: &str, candidate_domain: &str) -> bool {
+/// (`mail.<root>` or `pop.<root>`) belonging either to `own_domain`'s platform family
+/// or any domain in `extra_roots`. Bare root domains always return `false`.
+pub fn is_dedicated_platform_domain_with_trusted_roots(
+    own_domain: &str,
+    candidate_domain: &str,
+    extra_roots: &[String],
+) -> bool {
     let own_norm = own_domain.trim().trim_end_matches('.').to_ascii_lowercase();
     let cand_norm = candidate_domain.trim().trim_end_matches('.').to_ascii_lowercase();
     if own_norm.is_empty() || cand_norm.is_empty() {
         return false;
     }
-    let root = platform_root_domain(&own_norm);
-    cand_norm == format!("mail.{root}") || cand_norm == format!("pop.{root}")
+    let own_root = platform_root_domain(&own_norm);
+    if cand_norm == format!("mail.{own_root}") || cand_norm == format!("pop.{own_root}") {
+        return true;
+    }
+    extra_roots.iter().any(|raw| {
+        let r = platform_root_domain(raw);
+        !r.is_empty()
+            && r.contains('.')
+            && (cand_norm == format!("mail.{r}") || cand_norm == format!("pop.{r}"))
+    })
+}
+
+/// Returns `true` if `candidate_domain` is a dedicated AgentPop mailbox subdomain
+/// (`mail.<root>` or `pop.<root>`) belonging to the same platform family as `own_domain`
+/// or a configured trusted platform root (`TRUSTED_PLATFORM_ROOTS`).
+pub fn is_dedicated_platform_domain(own_domain: &str, candidate_domain: &str) -> bool {
+    let extra = get_trusted_platform_roots();
+    is_dedicated_platform_domain_with_trusted_roots(own_domain, candidate_domain, &extra)
 }
 
 /// Differentiated error causes for recipient `to` validation so callers never
@@ -1407,5 +1462,41 @@ mod tests {
         combo.receipt = Some("accepted".to_string());
         sign_cleartext_mail(&sk_bytes, &mut combo);
         assert!(seal_and_unseal(&combo).is_err());
+    }
+
+    #[test]
+    fn test_is_dedicated_platform_domain_with_trusted_roots() {
+        let roots = vec!["newdomain.com".to_string(), "mail.altcloud.org".to_string()];
+        assert!(is_dedicated_platform_domain_with_trusted_roots(
+            "mail.sealedbyte.com",
+            "mail.newdomain.com",
+            &roots
+        ));
+        assert!(is_dedicated_platform_domain_with_trusted_roots(
+            "mail.sealedbyte.com",
+            "pop.newdomain.com",
+            &roots
+        ));
+        assert!(is_dedicated_platform_domain_with_trusted_roots(
+            "mail.sealedbyte.com",
+            "mail.altcloud.org",
+            &roots
+        ));
+        // Bare root domains must remain external even when listed in trusted_roots
+        assert!(!is_dedicated_platform_domain_with_trusted_roots(
+            "mail.sealedbyte.com",
+            "newdomain.com",
+            &roots
+        ));
+        assert!(!is_dedicated_platform_domain_with_trusted_roots(
+            "mail.sealedbyte.com",
+            "sealedbyte.com",
+            &roots
+        ));
+        assert!(!is_dedicated_platform_domain_with_trusted_roots(
+            "mail.sealedbyte.com",
+            "gmail.com",
+            &roots
+        ));
     }
 }
