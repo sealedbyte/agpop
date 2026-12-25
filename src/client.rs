@@ -25,7 +25,7 @@ use tokio::time::timeout;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
-pub const AGPOP_VERSION: &str = "0.10.6-beta";
+pub const AGPOP_VERSION: &str = "0.11.0-beta";
 pub const INBOX_OWNER_FILE: &str = ".inbox-owner";
 const INBOX_OWNER_TMP_PREFIX: &str = ".inbox-owner.tmp.";
 pub const CURL_BIN: &str = if cfg!(windows) { "curl.exe" } else { "curl" };
@@ -209,6 +209,10 @@ impl TeamCardPatch {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalIdentity {
     pub prefix: String,
@@ -232,6 +236,10 @@ pub struct LocalIdentity {
     pub token: Option<String>,
     #[serde(default)]
     pub allow_list: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,7 +254,7 @@ impl std::fmt::Display for ReadIdentityError {
         match self {
             ReadIdentityError::NotFound => write!(
                 f,
-                "identity not initialized in current directory (run `agpop init` or pass `--config <path>`)"
+                "identity not initialized (run `agpop init --as <profile>` or pass `--config <path>`)"
             ),
             ReadIdentityError::Io(msg) | ReadIdentityError::Corrupted(msg) => {
                 write!(f, "{msg}")
@@ -283,7 +291,7 @@ pub fn load_identity(path: &Path) -> Result<LocalIdentity, &'static str> {
         Ok(v) => v,
         Err(ReadIdentityError::NotFound | ReadIdentityError::Io(_)) => {
             return Err(
-                "identity not initialized in current directory (run `agpop init` or pass `--config <path>`)",
+                "identity not initialized (run `agpop init --as <profile>` or pass `--config <path>`)",
             );
         }
         Err(ReadIdentityError::Corrupted(_)) => {
@@ -1699,6 +1707,8 @@ pub fn generate_fresh_identity(prefix: &str) -> LocalIdentity {
         email: None,
         token: None,
         allow_list: Some(vec![default_dom]),
+        archived: false,
+        archived_at_ms: None,
     }
 }
 

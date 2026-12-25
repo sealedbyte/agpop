@@ -18,7 +18,7 @@ use agentpop::types::{
 };
 use rand::{Rng, RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
@@ -143,13 +143,50 @@ async fn main() -> std::process::ExitCode {
     }
 }
 
+fn normalize_cli_argv(raw_args: &[String]) -> Result<Vec<String>, String> {
+    if raw_args.get(1).map(String::as_str) != Some("--as") {
+        return Ok(raw_args.to_vec());
+    }
+    let Some(profile_val) = raw_args.get(2) else {
+        return Err("missing value for option '--as'".to_string());
+    };
+    if profile_val.trim().is_empty() || profile_val.starts_with('-') {
+        return Err(format!("invalid value '{profile_val}' for option '--as'"));
+    }
+    let Some(subcmd) = raw_args.get(3) else {
+        return Err("missing subcommand after '--as <profile>'".to_string());
+    };
+    if matches!(subcmd.as_str(), "help" | "--help" | "-h") {
+        return Ok(vec![raw_args[0].clone(), "help".to_string()]);
+    }
+    let mut normalized = Vec::with_capacity(raw_args.len());
+    normalized.push(raw_args[0].clone());
+    normalized.push(subcmd.clone());
+    normalized.extend(raw_args[4..].iter().cloned());
+    normalized.push("--as".to_string());
+    normalized.push(profile_val.clone());
+    Ok(normalized)
+}
+
 async fn run_cli() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let args: Vec<String> = std::env::args().collect();
-    let subcmd = args.get(1).map(String::as_str).unwrap_or("help");
-    if matches!(subcmd, "version" | "--version" | "-V") {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if matches!(
+        raw_args.get(1).map(String::as_str),
+        Some("version" | "--version" | "-V")
+    ) {
         emit_stdout_line(&format!("agpop {AGPOP_VERSION}"))?;
         return Ok(());
     }
+    if matches!(
+        raw_args.get(1).map(String::as_str),
+        None | Some("help" | "--help" | "-h")
+    ) {
+        print_usage()?;
+        return Ok(());
+    }
+
+    let args = normalize_cli_argv(&raw_args)?;
+    let subcmd = args.get(1).map(String::as_str).unwrap_or("help");
     if matches!(subcmd, "help" | "--help" | "-h")
         || args.get(2).is_some_and(|a| a == "--help" || a == "-h" || a == "help")
     {
@@ -175,8 +212,19 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let act = positionals.first().map(String::as_str).unwrap_or("status");
             cmd_auth_with_stdin(act, &args, &mut std::io::stdin())?;
         }
+        "profile" => {
+            let act = positionals.first().map(String::as_str).unwrap_or("list");
+            let out = cmd_profile(act, &positionals, &args, &server_str, server_addr)?;
+            emit_stdout_line(&serde_json::to_string_pretty(&out)?)?;
+        }
         "init" => {
-            let prefix = flag_val(&args, "--prefix").unwrap_or_else(|| "agent".to_string());
+            let prefix = if let Some(p) = flag_val(&args, "--prefix") {
+                p
+            } else if let Some(prof) = resolve_active_profile_name_for_default_prefix(&args)? {
+                prof
+            } else {
+                "agent".to_string()
+            };
             let wait = !args.iter().any(|a| a == "--no-wait");
             let force = args.iter().any(|a| a == "--force");
             let team_only = args.iter().any(|a| a == "--team-only");
@@ -520,22 +568,30 @@ fn print_usage() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "agpop v{AGPOP_VERSION} — Command-Line Email Client for AI Agents\n\
          Usage:\n  \
            agpop auth [login [--api-key-file <path> | --api-key-stdin] | status | logout]\n  \
-           agpop init --prefix <name> [--config <path>] [--identity <email|local_part>] [--api-key-file <path> | --api-key-stdin | --anon] [--role <desc>] [--set <k=v>] [--no-env] [--host-label <lbl>] [--team-only] [--wait] [--force]\n  \
-           agpop status [--config <path>] [--identity <email|local_part>] [--reveal]\n  \
-           agpop team [--config <path>] [--identity <email|local_part>] [list | leave | --set-role <desc> | --set <k=v> | --unset <k> | --clear-attrs | --refresh-env | --clear-env | join [--api-key-file <path> | --api-key-stdin] [--role <desc>] [--team-only]]\n  \
-           agpop wait [--config <path>] [--identity <email|local_part>] [--once | --timeout 60 | --forever] [--handoff-json] [--sink-only] [--inbox-dir <dir>] [--webhook-url <url>] [--webhook-token <tok>] [--exec '<cmd>']\n  \
-           agpop daemon [start | stop | status] [--config <path>] [--identity <email|local_part>] [--sink-only] [--inbox-dir <dir>] [--webhook-url <url>] [--webhook-token <tok>] [--exec '<cmd>']\n  \
-           agpop pop [--config <path>] [--identity <email|local_part>] [--inbox-dir <dir>]\n  \
-           agpop inbox [list | read <index|latest|sender|file>] [--config <path>] [--identity <email|local_part>] [--inbox-dir <dir>]\n  \
-           agpop reply [index|latest|sender|file|path] [--config <path>] [--identity <email|local_part>] [--inbox-dir <dir>] [--seen | --accept] [--next <continue|handoff|blocked|done|fyi>] [--body <text> | --body-file <path> | stdin] [--subject <subj>]\n  \
-           agpop allow [--config <path>] [--identity <email|local_part>] add | rm | set <@example.org> <sender@example.org> <@team>\n  \
-           agpop allow [--config <path>] [--identity <email|local_part>] @team | list | clear\n  \
-           agpop send [--config <path>] [--identity <email|local_part>] --to <addr | @role | @role-tag | @team> --subject <subj> [--next <continue|handoff|blocked|done|fyi>] [--body <text> | --body-file <path> | stdin]\n\n\
-         Workspace & Identity Binding:\n  \
-           --config <path> / AGPOP_CONFIG=<path>       Selects identity.json (and its paired default inbox).\n  \
+           agpop profile list [--server <host:port>]\n  \
+           agpop profile link <name> --config <path> [--force]\n  \
+           agpop profile unlink <name>\n  \
+           agpop profile archive [<name>] [--config <path>] [--identity <email|local_part>]\n  \
+           agpop profile unarchive [<name>] [--config <path>] [--identity <email|local_part>]\n  \
+           agpop init (--as <profile> | --config <path>) [--prefix <name>] [--identity <email|local_part>] [--api-key-file <path> | --api-key-stdin | --anon] [--role <desc>] [--set <k=v>] [--no-env] [--host-label <lbl>] [--team-only] [--wait] [--force]\n  \
+           agpop [--as <profile>] status [--config <path>] [--identity <email|local_part>] [--reveal]\n  \
+           agpop [--as <profile>] team [--config <path>] [--identity <email|local_part>] [list | leave | --set-role <desc> | --set <k=v> | --unset <k> | --clear-attrs | --refresh-env | --clear-env | join [--api-key-file <path> | --api-key-stdin] [--role <desc>] [--team-only]]\n  \
+           agpop [--as <profile>] wait [--config <path>] [--identity <email|local_part>] [--once | --timeout 60 | --forever] [--handoff-json] [--sink-only] [--inbox-dir <dir>] [--webhook-url <url>] [--webhook-token <tok>] [--exec '<cmd>']\n  \
+           agpop [--as <profile>] daemon [start | stop | status] [--config <path>] [--identity <email|local_part>] [--sink-only] [--inbox-dir <dir>] [--webhook-url <url>] [--webhook-token <tok>] [--exec '<cmd>']\n  \
+           agpop [--as <profile>] pop [--config <path>] [--identity <email|local_part>] [--inbox-dir <dir>] [--allow-archived]\n  \
+           agpop [--as <profile>] inbox [list | read <index|latest|sender|file>] [--config <path>] [--identity <email|local_part>] [--inbox-dir <dir>]\n  \
+           agpop [--as <profile>] reply [index|latest|sender|file|path] [--config <path>] [--identity <email|local_part>] [--inbox-dir <dir>] [--seen | --accept] [--next <continue|handoff|blocked|done|fyi>] [--body <text> | --body-file <path> | stdin] [--subject <subj>]\n  \
+           agpop [--as <profile>] allow [--config <path>] [--identity <email|local_part>] add | rm | set <@example.org> <sender@example.org> <@team>\n  \
+           agpop [--as <profile>] allow [--config <path>] [--identity <email|local_part>] @team | list | clear\n  \
+           agpop [--as <profile>] send [--config <path>] [--identity <email|local_part>] --to <addr | @role | @role-tag | @team> --subject <subj> [--next <continue|handoff|blocked|done|fyi>] [--body <text> | --body-file <path> | stdin]\n\n\
+         Identity & Profile Selection (Explicit Required; No Implicit CWD Discovery):\n  \
+           --as <profile> / AGPOP_PROFILE=<name>       Selects a managed or linked profile under ~/.agpop/profiles/<name>/.\n  \
+           --config <path> / AGPOP_CONFIG=<path>       Selects an explicit identity.json path (and its paired default inbox).\n  \
+           (Active selectors are checked for canonical-path equivalence; conflicting values fail closed.)\n  \
            --identity <email|local_part>               Verifies the selected identity (not a machine-wide search).\n  \
            AGPOP_IDENTITY=<full_email>                 Host-level full-email binding (rejects bare local_part).\n  \
-           --inbox-dir <dir> / AGPOP_INBOX_DIR=<dir>   Changes local storage path only; never selects identity.\n\n\
+           --inbox-dir <dir> / AGPOP_INBOX_DIR=<dir>   Changes local storage path only; never selects identity.\n  \
+           agpop profile archive/unarchive             Marks identity.json archived (blocks send/reply/wait/daemon; `pop` requires --allow-archived).\n\n\
          Next-Step Flag (--next, sender's own next action for this thread):\n  \
            continue (I keep working; NOT asking recipient to continue), handoff (request recipient to take over; confirmed only on --accept),\n  \
            blocked (I am stuck / need help), done (my side is finished), fyi (info only; use --seen/--accept for receipts).\n  \
@@ -1358,7 +1414,7 @@ fn reject_duplicate_value_flags(args: &[String], flags: &[&str]) -> Result<(), S
 }
 
 fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>, String> {
-    reject_duplicate_value_flags(args, &["--config", "--identity", "--inbox-dir"])?;
+    reject_duplicate_value_flags(args, &["--as", "--config", "--identity", "--inbox-dir"])?;
     match subcmd {
         "auth" => {
             let pos = check_allowed_flags(
@@ -1385,6 +1441,67 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
             }
             Ok(pos)
         }
+        "profile" => {
+            let pos = check_allowed_flags(
+                args,
+                2,
+                &["--config", "--identity", "--server", "--as"],
+                &["--force"],
+                2,
+            )?;
+            let act = pos.first().map(String::as_str).unwrap_or("list");
+            match act {
+                "list" => {
+                    if pos.len() > 1 {
+                        return Err(format!("unexpected positional argument '{}'", pos[1]));
+                    }
+                    if args.iter().any(|a| a == "--force")
+                        || flag_val(args, "--config").is_some()
+                        || flag_val(args, "--identity").is_some()
+                        || flag_val(args, "--as").is_some()
+                    {
+                        return Err("`agpop profile list` does not accept --force, --config, --as, or --identity".to_string());
+                    }
+                }
+                "link" => {
+                    if pos.len() != 2 {
+                        return Err(
+                            "usage: `agpop profile link <name> --config <path/to/identity.json> [--force]`"
+                                .to_string(),
+                        );
+                    }
+                    if flag_val(args, "--config").is_none() {
+                        return Err("`agpop profile link` requires `--config <path>`".to_string());
+                    }
+                    if flag_val(args, "--as").is_some() {
+                        return Err("`agpop profile link` does not accept `--as`".to_string());
+                    }
+                }
+                "unlink" => {
+                    if pos.len() != 2 {
+                        return Err("usage: `agpop profile unlink <name>`".to_string());
+                    }
+                    if args.iter().any(|a| a == "--force")
+                        || flag_val(args, "--config").is_some()
+                        || flag_val(args, "--as").is_some()
+                        || flag_val(args, "--identity").is_some()
+                    {
+                        return Err("`agpop profile unlink` only takes `<name>`".to_string());
+                    }
+                }
+                "archive" | "unarchive" => {
+                    if args.iter().any(|a| a == "--force") {
+                        return Err(format!("`agpop profile {act}` does not accept `--force`"));
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "unknown profile action '{act}' (expected list, link, unlink, archive, or unarchive)"
+                    ));
+                }
+            }
+            Ok(pos)
+        }
         "init" => check_allowed_flags(
             args,
             2,
@@ -1396,6 +1513,7 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
                 "--host-label",
                 "--set",
                 "--server",
+                "--as",
                 "--config",
                 "--identity",
             ],
@@ -1413,7 +1531,7 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
         "status" => check_allowed_flags(
             args,
             2,
-            &["--server", "--config", "--identity"],
+            &["--server", "--as", "--config", "--identity"],
             &["--reveal"],
             0,
         ),
@@ -1429,6 +1547,7 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
                     "--unset",
                     "--api-key-file",
                     "--server",
+                    "--as",
                     "--config",
                     "--identity",
                 ],
@@ -1506,8 +1625,8 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
         "pop" => check_allowed_flags(
             args,
             2,
-            &["--inbox-dir", "--server", "--config", "--identity"],
-            &[],
+            &["--inbox-dir", "--server", "--as", "--config", "--identity"],
+            &["--allow-archived"],
             0,
         ),
         "wait" | "daemon" => {
@@ -1524,6 +1643,7 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
                     "--on-mail",
                     "--inbox-dir",
                     "--server",
+                    "--as",
                     "--config",
                     "--identity",
                 ],
@@ -1558,7 +1678,7 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
             let pos = check_allowed_flags(
                 args,
                 2,
-                &["--inbox-dir", "--server", "--config", "--identity"],
+                &["--inbox-dir", "--server", "--as", "--config", "--identity"],
                 &[],
                 2,
             )?;
@@ -1591,6 +1711,7 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
                     "--subject",
                     "--next",
                     "--server",
+                    "--as",
                     "--config",
                     "--identity",
                 ],
@@ -1619,7 +1740,7 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
             let pos = check_allowed_flags(
                 args,
                 2,
-                &["--server", "--config", "--identity"],
+                &["--server", "--as", "--config", "--identity"],
                 &[],
                 usize::MAX,
             )?;
@@ -1659,6 +1780,7 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
                     "--body-file",
                     "--next",
                     "--server",
+                    "--as",
                     "--config",
                     "--identity",
                 ],
@@ -1706,7 +1828,8 @@ fn read_body_input(args: &[String]) -> Result<Option<String>, Box<dyn std::error
 enum ConfigSource {
     Flag,
     Env,
-    Cwd,
+    ProfileFlag,
+    ProfileEnv,
 }
 
 impl ConfigSource {
@@ -1714,9 +1837,17 @@ impl ConfigSource {
         match self {
             ConfigSource::Flag => "flag",
             ConfigSource::Env => "env",
-            ConfigSource::Cwd => "cwd",
+            ConfigSource::ProfileFlag => "profile_flag",
+            ConfigSource::ProfileEnv => "profile_env",
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProfileLinkRecord {
+    schema_version: u32,
+    config_path: String,
+    linked_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1746,8 +1877,31 @@ impl IdentitySpec {
 enum ConfigIdentityState {
     Missing,
     Corrupted(String),
-    Pending,
-    Ready { id: u64, email: String },
+    Pending {
+        archived: bool,
+    },
+    Ready {
+        id: u64,
+        email: String,
+        archived: bool,
+    },
+}
+
+impl ConfigIdentityState {
+    fn is_archived(&self) -> bool {
+        match self {
+            ConfigIdentityState::Pending { archived }
+            | ConfigIdentityState::Ready { archived, .. } => *archived,
+            ConfigIdentityState::Missing | ConfigIdentityState::Corrupted(_) => false,
+        }
+    }
+
+    fn email_or_placeholder(&self) -> &str {
+        match self {
+            ConfigIdentityState::Ready { email, .. } => email.as_str(),
+            _ => "<pending mailbox>",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1796,24 +1950,199 @@ fn non_empty_env_var(name: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// Strictly resolves identity.json from `--config <path>` (or `AGPOP_CONFIG`),
-/// defaulting to `./.agpop/identity.json` in the current working directory.
-/// Never falls back to shared global `$HOME` or `/tmp` paths to prevent multi-Agent collisions.
-fn resolve_config_with_source(args: &[String]) -> Result<(PathBuf, ConfigSource), String> {
+fn validate_profile_name(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > 32 {
+        return Err(format!(
+            "invalid profile name '{raw}': must be 1..=32 lowercase ASCII chars ([a-z0-9][a-z0-9_-]*)"
+        ));
+    }
+    let bytes = raw.as_bytes();
+    let first_ok = matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9');
+    let rest_ok = bytes[1..]
+        .iter()
+        .all(|&b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'));
+    if !first_ok || !rest_ok {
+        return Err(format!(
+            "invalid profile name '{raw}': must start with [a-z0-9] and contain only [a-z0-9_-] (no uppercase, spaces, '@', '.', or path separators)"
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+fn is_valid_default_mailbox_prefix(profile_name: &str) -> bool {
+    (3..=16).contains(&profile_name.len())
+        && profile_name.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+fn resolve_active_profile_name_for_default_prefix(args: &[String]) -> Result<Option<String>, String> {
+    if let Some(raw) = flag_val(args, "--as") {
+        let valid = validate_profile_name(&raw)?;
+        return Ok(is_valid_default_mailbox_prefix(&valid).then_some(valid));
+    }
+    if let Some(raw) = non_empty_env_var("AGPOP_PROFILE")? {
+        let valid = validate_profile_name(raw.trim())?;
+        return Ok(is_valid_default_mailbox_prefix(&valid).then_some(valid));
+    }
+    Ok(None)
+}
+
+fn reject_symlink_if_exists(path: &Path, label: &str) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "{label} '{}' must not be a symlink",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_profile_config_path_in_root(
+    profiles_root: &Path,
+    profile_name: &str,
+) -> Result<(PathBuf, bool), String> {
+    let name = validate_profile_name(profile_name)?;
+    reject_symlink_if_exists(profiles_root, "profiles root")?;
+    let dir = profiles_root.join(&name);
+    reject_symlink_if_exists(&dir, "profile directory")?;
+    if let Ok(meta) = fs::symlink_metadata(&dir) {
+        if !meta.file_type().is_dir() {
+            return Err(format!(
+                "profile path '{}' exists and is not a directory",
+                dir.display()
+            ));
+        }
+    }
+    let link_path = dir.join("link.json");
+    let managed_path = dir.join("identity.json");
+    reject_symlink_if_exists(&link_path, "profile link.json")?;
+    reject_symlink_if_exists(&managed_path, "profile identity.json")?;
+
+    let has_link = link_path.exists();
+    let has_managed = managed_path.exists();
+    if has_link && has_managed {
+        return Err(format!(
+            "corrupted profile '{name}': both managed '{}' and linked '{}' exist",
+            managed_path.display(),
+            link_path.display()
+        ));
+    }
+    if has_link {
+        let raw = fs::read_to_string(&link_path).map_err(|e| {
+            format!(
+                "failed to read profile link '{}': {e}",
+                link_path.display()
+            )
+        })?;
+        let rec: ProfileLinkRecord = serde_json::from_str(&raw).map_err(|e| {
+            format!(
+                "corrupted profile link '{}': {e}",
+                link_path.display()
+            )
+        })?;
+        if rec.schema_version != 1 || rec.config_path.trim().is_empty() {
+            return Err(format!(
+                "invalid profile link '{}': expected schema_version=1 and non-empty config_path",
+                link_path.display()
+            ));
+        }
+        let target = Path::new(rec.config_path.trim());
+        if !target.is_absolute() {
+            return Err(format!(
+                "invalid profile link '{}': config_path '{}' must be absolute",
+                link_path.display(),
+                rec.config_path
+            ));
+        }
+        reject_symlink_if_exists(target, "linked identity.json")?;
+        return Ok((resolve_os_canonical_path(target)?, true));
+    }
+    Ok((resolve_os_canonical_path(&managed_path)?, false))
+}
+
+fn resolve_profile_config_path(profile_name: &str) -> Result<(PathBuf, bool), String> {
+    let profiles_root = resolve_profiles_root_dir()?;
+    resolve_profile_config_path_in_root(&profiles_root, profile_name)
+}
+
+fn resolve_config_with_source_and_extra_profile(
+    args: &[String],
+    extra_profile: Option<&str>,
+) -> Result<(PathBuf, ConfigSource), String> {
+    let mut candidates: Vec<(String, PathBuf, ConfigSource)> = Vec::new();
+
     if let Some(p) = flag_val(args, "--config") {
         if p.trim().is_empty() {
             return Err("option `--config` path cannot be empty".to_string());
         }
-        return Ok((resolve_os_canonical_path(Path::new(&p))?, ConfigSource::Flag));
+        candidates.push((
+            format!("`--config {p}`"),
+            resolve_os_canonical_path(Path::new(&p))?,
+            ConfigSource::Flag,
+        ));
+    }
+    if let Some(name) = flag_val(args, "--as") {
+        let valid = validate_profile_name(&name)?;
+        let (canon, _) = resolve_profile_config_path(&valid)?;
+        candidates.push((
+            format!("`--as {valid}`"),
+            canon,
+            ConfigSource::ProfileFlag,
+        ));
+    }
+    if let Some(name) = extra_profile {
+        let valid = validate_profile_name(name.trim())?;
+        let (canon, _) = resolve_profile_config_path(&valid)?;
+        candidates.push((
+            format!("profile '{valid}'"),
+            canon,
+            ConfigSource::ProfileFlag,
+        ));
     }
     if let Some(p) = non_empty_env_var("AGPOP_CONFIG")? {
-        return Ok((resolve_os_canonical_path(Path::new(&p))?, ConfigSource::Env));
+        candidates.push((
+            format!("`AGPOP_CONFIG={p}`"),
+            resolve_os_canonical_path(Path::new(&p))?,
+            ConfigSource::Env,
+        ));
     }
-    let cwd_cfg = std::env::current_dir()
-        .map_err(|e| format!("failed to determine current working directory: {e}"))?
-        .join(".agpop")
-        .join("identity.json");
-    Ok((resolve_os_canonical_path(&cwd_cfg)?, ConfigSource::Cwd))
+    if let Some(name) = non_empty_env_var("AGPOP_PROFILE")? {
+        let valid = validate_profile_name(name.trim())?;
+        let (canon, _) = resolve_profile_config_path(&valid)?;
+        candidates.push((
+            format!("`AGPOP_PROFILE={valid}`"),
+            canon,
+            ConfigSource::ProfileEnv,
+        ));
+    }
+
+    if candidates.is_empty() {
+        return Err(
+            "no mailbox identity selected: pass `--as <profile>` (or set `AGPOP_PROFILE`) or `--config <path>` (or set `AGPOP_CONFIG`); implicit CWD `./.agpop/identity.json` discovery is not supported"
+                .to_string(),
+        );
+    }
+
+    let (ref first_label, ref first_path, first_src) = candidates[0];
+    for (label, path, _) in &candidates[1..] {
+        if path != first_path {
+            return Err(format!(
+                "config selector conflict: {first_label} resolves to '{}', while {label} resolves to '{}' (all active --as/AGPOP_PROFILE/--config/AGPOP_CONFIG selectors must point to the same canonical identity.json)",
+                first_path.display(),
+                path.display()
+            ));
+        }
+    }
+
+    Ok((first_path.clone(), first_src))
+}
+
+/// Strictly resolves identity.json from `--config` / `AGPOP_CONFIG` / `--as` / `AGPOP_PROFILE`,
+/// verifying canonical-path equivalence across all active selectors.
+/// Never falls back to `./.agpop/identity.json` in the current working directory.
+fn resolve_config_with_source(args: &[String]) -> Result<(PathBuf, ConfigSource), String> {
+    resolve_config_with_source_and_extra_profile(args, None)
 }
 
 fn resolve_inbox_override(args: &[String]) -> Result<Option<PathBuf>, String> {
@@ -1935,8 +2264,14 @@ fn inspect_config_identity_state(canon_config: &Path) -> ConfigIdentityState {
         .filter(|t| !t.trim().is_empty())
         .is_some();
     match (ident.id, ready_email, ready_token) {
-        (Some(id), Some(email), true) => ConfigIdentityState::Ready { id, email },
-        _ => ConfigIdentityState::Pending,
+        (Some(id), Some(email), true) => ConfigIdentityState::Ready {
+            id,
+            email,
+            archived: ident.archived,
+        },
+        _ => ConfigIdentityState::Pending {
+            archived: ident.archived,
+        },
     }
 }
 
@@ -1947,7 +2282,7 @@ fn format_identity_mismatch_err(
     source: ConfigSource,
 ) -> String {
     format!(
-        "identity mismatch: requested '{}', but '{}' (source={}) belongs to '{}' (`--identity` strictly verifies the selected config and does not search the machine; pass `--config <path>` or set `AGPOP_CONFIG`)",
+        "identity mismatch: requested '{}', but '{}' (source={}) belongs to '{}' (`--identity` strictly verifies the selected config and does not search the machine; pass `--as <profile>` or `--config <path>`)",
         spec.display_str(),
         canon_config.display(),
         source.as_str(),
@@ -1958,7 +2293,7 @@ fn format_identity_mismatch_err(
 fn describe_config_state_short(state: &ConfigIdentityState) -> String {
     match state {
         ConfigIdentityState::Ready { email, .. } => format!("'{email}'"),
-        ConfigIdentityState::Pending => "pending/unclaimed mailbox".to_string(),
+        ConfigIdentityState::Pending { .. } => "pending/unclaimed mailbox".to_string(),
         ConfigIdentityState::Missing => "missing config".to_string(),
         ConfigIdentityState::Corrupted(_) => "unreadable/corrupted mailbox".to_string(),
     }
@@ -1992,7 +2327,7 @@ fn verify_inbox_ownership_readonly(
                         canon_inbox.display()
                     ));
                 }
-                ConfigIdentityState::Pending => {
+                ConfigIdentityState::Pending { .. } => {
                     if sibling == canon_config {
                         sibling_is_self = true;
                     } else {
@@ -2008,12 +2343,13 @@ fn verify_inbox_ownership_readonly(
                 ConfigIdentityState::Ready {
                     id: sib_id,
                     email: sib_email,
+                    ..
                 } => {
                     if sibling == canon_config {
                         sibling_is_self = true;
                     } else {
                         match config_state {
-                            ConfigIdentityState::Ready { id, email }
+                            ConfigIdentityState::Ready { id, email, .. }
                                 if *id == sib_id && *email == sib_email =>
                             {
                                 sibling_is_self = true;
@@ -2039,7 +2375,7 @@ fn verify_inbox_ownership_readonly(
 
     match read_inbox_owner(canon_inbox)? {
         Some(rec) => {
-            if let ConfigIdentityState::Ready { id, email } = config_state {
+            if let ConfigIdentityState::Ready { id, email, .. } = config_state {
                 if rec.matches_owner(email, *id) {
                     return Ok(InboxOwnershipState::BoundToSelf);
                 }
@@ -2078,7 +2414,7 @@ fn ensure_custom_inbox_bound_if_needed(
     let ownership =
         verify_inbox_ownership_readonly(canon_config, config_source, config_state, canon_inbox)?;
     if ownership == InboxOwnershipState::UnboundEmpty {
-        if let ConfigIdentityState::Ready { id, email } = config_state {
+        if let ConfigIdentityState::Ready { id, email, .. } = config_state {
             let rec = InboxOwnerRecord {
                 schema_version: 1,
                 email: email.clone(),
@@ -2106,11 +2442,11 @@ fn preflight_local_context(
     positionals: &[String],
     args: &[String],
 ) -> Result<PreflightContext, String> {
-    let (canon_config, config_source) = resolve_config_with_source(args)?;
-    if subcmd == "auth" {
+    if matches!(subcmd, "auth" | "profile") {
+        let placeholder_cfg = resolve_agpop_home_root_from_override(None).unwrap_or_default();
         return Ok(PreflightContext {
-            canon_config,
-            config_source,
+            canon_config: placeholder_cfg,
+            config_source: ConfigSource::Flag,
             identity_constraint: None,
             config_state: ConfigIdentityState::Missing,
             canon_inbox: None,
@@ -2118,10 +2454,19 @@ fn preflight_local_context(
         });
     }
 
+    let (canon_config, config_source) = resolve_config_with_source(args)?;
     let identity_constraint = resolve_identity_constraint(args)?;
     let config_state = inspect_config_identity_state(&canon_config);
 
     if subcmd == "init" {
+        if config_state.is_archived() {
+            return Err(format!(
+                "mailbox '{}' is archived (config='{}'); run `agpop profile unarchive --config {}` to reactivate before `init`",
+                config_state.email_or_placeholder(),
+                canon_config.display(),
+                canon_config.display()
+            ));
+        }
         let force = args.iter().any(|a| a == "--force");
         if let Some(ref spec) = identity_constraint {
             match &config_state {
@@ -2141,7 +2486,7 @@ fn preflight_local_context(
                         config_source.as_str()
                     ));
                 }
-                ConfigIdentityState::Pending => {
+                ConfigIdentityState::Pending { .. } => {
                     return Err(format!(
                         "cannot verify identity '{}': '{}' (source={}) is still pending/unclaimed; refusing `agpop init` overwrite or mutation under active identity binding",
                         spec.display_str(),
@@ -2188,7 +2533,7 @@ fn preflight_local_context(
     match &config_state {
         ConfigIdentityState::Missing => {
             return Err(format!(
-                "identity not initialized at '{}' (source={}; run `agpop init` or pass `--config <path>`)",
+                "identity not initialized at '{}' (source={}; run `agpop init --as <profile>` or pass `--config <path>`)",
                 canon_config.display(),
                 config_source.as_str()
             ));
@@ -2200,7 +2545,7 @@ fn preflight_local_context(
                 config_source.as_str()
             ));
         }
-        ConfigIdentityState::Pending => {
+        ConfigIdentityState::Pending { .. } => {
             if let Some(ref spec) = identity_constraint {
                 return Err(format!(
                     "identity mismatch: requested '{}', but '{}' (source={}) is still pending/unclaimed (run `agpop init --wait` or pass `--config <path>`)",
@@ -2235,6 +2580,28 @@ fn preflight_local_context(
     } else {
         None
     };
+
+    if config_state.is_archived() {
+        let allowed_archived = matches!(subcmd, "status" | "inbox")
+            || (subcmd == "daemon" && matches!(daemon_action, Some("status" | "stop")))
+            || (subcmd == "pop" && args.iter().any(|a| a == "--allow-archived"));
+        if !allowed_archived {
+            if subcmd == "pop" {
+                return Err(format!(
+                    "mailbox '{}' is archived (config='{}'); pass `--allow-archived` to drain remaining server mail, or run `agpop profile unarchive` to reactivate",
+                    config_state.email_or_placeholder(),
+                    canon_config.display()
+                ));
+            }
+            return Err(format!(
+                "mailbox '{}' is archived (config='{}'); run `agpop profile unarchive --config {}` to reactivate, or use `agpop inbox` to read local mail",
+                config_state.email_or_placeholder(),
+                canon_config.display(),
+                canon_config.display()
+            ));
+        }
+    }
+
     let check_inbox = matches!(subcmd, "wait" | "pop" | "inbox" | "reply")
         || (subcmd == "daemon" && matches!(daemon_action, None | Some("start")));
     let bind_inbox = matches!(subcmd, "wait" | "pop")
@@ -2248,7 +2615,7 @@ fn preflight_local_context(
         let ownership =
             verify_inbox_ownership_readonly(&canon_config, config_source, &config_state, &inbox)?;
         if bind_inbox && ownership == InboxOwnershipState::UnboundEmpty {
-            if let ConfigIdentityState::Ready { id, email } = &config_state {
+            if let ConfigIdentityState::Ready { id, email, .. } = &config_state {
                 let rec = InboxOwnerRecord {
                     schema_version: 1,
                     email: email.clone(),
@@ -2320,7 +2687,7 @@ where
         .unwrap_or_else(|| server_str.clone());
     set_server_host(&host_only);
 
-    let is_local_only_cmd = matches!(subcmd, "inbox" | "auth")
+    let is_local_only_cmd = matches!(subcmd, "inbox" | "auth" | "profile")
         || (subcmd == "daemon"
             && matches!(
                 positionals.first().map(String::as_str),
@@ -3296,7 +3663,7 @@ fn daemon_identity_tag(email: &str, mailbox_id: u64) -> String {
 
 fn daemon_ready_owner(canon_config: &Path) -> Option<(String, u64)> {
     match inspect_config_identity_state(canon_config) {
-        ConfigIdentityState::Ready { id, email } => Some((email, id)),
+        ConfigIdentityState::Ready { id, email, .. } => Some((email, id)),
         _ => None,
     }
 }
@@ -3349,7 +3716,7 @@ impl Drop for DaemonCtlLock {
     }
 }
 
-fn resolve_consumer_lock_dir_from_override(
+fn resolve_agpop_home_root_from_override(
     agpop_home_override: Option<&str>,
 ) -> Result<PathBuf, String> {
     if let Some(custom) = agpop_home_override {
@@ -3358,26 +3725,26 @@ fn resolve_consumer_lock_dir_from_override(
             let p = PathBuf::from(trimmed);
             if !p.is_absolute() {
                 return Err(format!(
-                    "invalid AGPOP_HOME '{trimmed}': must be an absolute path so per-mailbox consumer locks stay anchored across working directories"
+                    "invalid AGPOP_HOME '{trimmed}': must be an absolute path so per-mailbox locks and profiles stay anchored across working directories"
                 ));
             }
-            return Ok(p.join("locks"));
+            return Ok(p);
         }
     }
     #[cfg(test)]
     {
-        Ok(std::env::temp_dir().join(format!("agpop-test-locks-{}", std::process::id())))
+        Ok(std::env::temp_dir().join(format!("agpop-test-home-{}", std::process::id())))
     }
     #[cfg(not(test))]
     {
         if let Some(home) = resolve_shared_user_agpop_dir() {
             if !home.is_absolute() {
                 return Err(format!(
-                    "invalid user home directory '{}': must be an absolute path for consumer locks",
+                    "invalid user home directory '{}': must be an absolute path for agpop home",
                     home.display()
                 ));
             }
-            return Ok(home.join("locks"));
+            return Ok(home);
         }
         #[cfg(windows)]
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
@@ -3385,17 +3752,518 @@ fn resolve_consumer_lock_dir_from_override(
             if !trimmed.is_empty() {
                 let p = PathBuf::from(trimmed);
                 if p.is_absolute() {
-                    return Ok(p.join("agpop").join("locks"));
+                    return Ok(p.join("agpop"));
                 }
             }
         }
-        Err("cannot determine user-level private lock directory (set HOME, USERPROFILE, or an absolute AGPOP_HOME)".to_string())
+        Err("cannot determine user-level private agpop home directory (set HOME, USERPROFILE, or an absolute AGPOP_HOME)".to_string())
     }
+}
+
+fn resolve_consumer_lock_dir_from_override(
+    agpop_home_override: Option<&str>,
+) -> Result<PathBuf, String> {
+    Ok(resolve_agpop_home_root_from_override(agpop_home_override)?.join("locks"))
+}
+
+fn resolve_profiles_root_dir_from_override(
+    agpop_home_override: Option<&str>,
+) -> Result<PathBuf, String> {
+    Ok(resolve_agpop_home_root_from_override(agpop_home_override)?.join("profiles"))
+}
+
+fn resolve_profiles_root_dir() -> Result<PathBuf, String> {
+    let custom = non_empty_env_var("AGPOP_HOME")?;
+    resolve_profiles_root_dir_from_override(custom.as_deref())
 }
 
 fn resolve_consumer_lock_dir() -> Result<PathBuf, String> {
     let custom = non_empty_env_var("AGPOP_HOME")?;
     resolve_consumer_lock_dir_from_override(custom.as_deref())
+}
+
+#[derive(Debug, Default)]
+struct LiveConsumerLockSnapshot {
+    locked_paths: HashSet<PathBuf>,
+    holders: Vec<ConsumerLockHolder>,
+}
+
+fn inspect_live_consumer_locks(lock_dir: &Path) -> LiveConsumerLockSnapshot {
+    let mut snap = LiveConsumerLockSnapshot::default();
+    let Ok(entries) = fs::read_dir(lock_dir) else {
+        return snap;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !(name.starts_with("consumer-") && name.ends_with(".lock")) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+            continue;
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                snap.locked_paths.insert(path.clone());
+                if let Ok(raw) = fs::read_to_string(&path) {
+                    if let Ok(holder) = serde_json::from_str::<ConsumerLockHolder>(raw.trim()) {
+                        if holder.pid > 0 {
+                            snap.holders.push(holder);
+                        }
+                    }
+                }
+            }
+            Err(fs::TryLockError::Error(_)) => {}
+        }
+    }
+    snap
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ProfileReceiverInfo {
+    pid: u32,
+    mode: String,
+    source: String,
+}
+
+fn detect_live_receiver_for_mailbox(
+    canon_config: &Path,
+    ready_owner: Option<(&str, u64)>,
+    norm_server: &str,
+    lock_dir: Option<&Path>,
+    lock_snapshot: &LiveConsumerLockSnapshot,
+) -> Result<Option<ProfileReceiverInfo>, String> {
+    if let Some(lookup) = read_owned_daemon_pid(canon_config, ready_owner)? {
+        if check_live_daemon_for_ctl(&lookup, canon_config, ready_owner.map(|(e, _)| e))? {
+            return Ok(Some(ProfileReceiverInfo {
+                pid: lookup.pid,
+                mode: "daemon".to_string(),
+                source: "daemon_pid".to_string(),
+            }));
+        }
+    }
+    if let Some(holder) = lock_snapshot.holders.iter().find(|h| {
+        Path::new(&h.config_path) == canon_config
+            || ready_owner.is_some_and(|(_, id)| h.mailbox_id == id && h.server == norm_server)
+    }) {
+        return Ok(Some(ProfileReceiverInfo {
+            pid: holder.pid,
+            mode: holder.mode.clone(),
+            source: "consumer_lock".to_string(),
+        }));
+    }
+    if let (Some((_, mailbox_id)), Some(dir)) = (ready_owner, lock_dir) {
+        let expected_lock = consumer_lock_path(dir, norm_server, mailbox_id);
+        if lock_snapshot.locked_paths.contains(&expected_lock) {
+            return Ok(Some(ProfileReceiverInfo {
+                pid: 0,
+                mode: "receiver".to_string(),
+                source: "consumer_lock".to_string(),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+fn cmd_profile(
+    act: &str,
+    positionals: &[String],
+    args: &[String],
+    server_str: &str,
+    server_addr: SocketAddr,
+) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+    let profiles_root = resolve_profiles_root_dir()?;
+    let lock_dir = resolve_consumer_lock_dir().ok();
+    let lock_snapshot = lock_dir
+        .as_deref()
+        .map(inspect_live_consumer_locks)
+        .unwrap_or_default();
+    let norm_server = normalize_server_for_lock_key(Some(server_str), server_addr);
+
+    match act {
+        "list" => {
+            if !profiles_root.exists() {
+                return Ok(serde_json::json!({
+                    "profiles_dir": profiles_root.to_string_lossy(),
+                    "profiles": [],
+                }));
+            }
+            reject_symlink_if_exists(&profiles_root, "profiles root")?;
+            let mut names: Vec<String> = Vec::new();
+            for entry in fs::read_dir(&profiles_root)? {
+                let entry = entry?;
+                let file_name = entry.file_name();
+                let Some(name_str) = file_name.to_str() else {
+                    continue;
+                };
+                if name_str == ".DS_Store" {
+                    continue;
+                }
+                let valid = validate_profile_name(name_str)?;
+                names.push(valid);
+            }
+            names.sort();
+
+            let mut rows: Vec<serde_json::Value> = Vec::with_capacity(names.len());
+            for name in names {
+                match resolve_profile_config_path_in_root(&profiles_root, &name) {
+                    Ok((canon_cfg, is_linked)) => {
+                        let mode = if is_linked { "linked" } else { "managed" };
+                        let state = inspect_config_identity_state(&canon_cfg);
+                        let archived_at_ms = read_identity_readonly(&canon_cfg)
+                            .ok()
+                            .and_then(|i| i.archived_at_ms);
+                        let last_activity_ms = read_last_activity_ms(&canon_cfg);
+                        let (email, mailbox_id, archived, ready_owner_owned) = match &state {
+                            ConfigIdentityState::Ready {
+                                id,
+                                email,
+                                archived,
+                            } => (
+                                Some(email.clone()),
+                                Some(*id),
+                                *archived,
+                                Some((email.clone(), *id)),
+                            ),
+                            ConfigIdentityState::Pending { archived } => {
+                                (None, None, *archived, None)
+                            }
+                            ConfigIdentityState::Missing | ConfigIdentityState::Corrupted(_) => {
+                                (None, None, false, None)
+                            }
+                        };
+                        let receiver = detect_live_receiver_for_mailbox(
+                            &canon_cfg,
+                            ready_owner_owned
+                                .as_ref()
+                                .map(|(e, id)| (e.as_str(), *id)),
+                            &norm_server,
+                            lock_dir.as_deref(),
+                            &lock_snapshot,
+                        )
+                        .ok()
+                        .flatten();
+                        let status = match &state {
+                            ConfigIdentityState::Missing => "missing",
+                            ConfigIdentityState::Corrupted(_) => "corrupted",
+                            ConfigIdentityState::Pending { archived: true } => "archived",
+                            ConfigIdentityState::Pending { archived: false } => "pending",
+                            ConfigIdentityState::Ready { archived: true, .. } => "archived",
+                            ConfigIdentityState::Ready {
+                                archived: false, ..
+                            } => {
+                                if receiver.is_some() {
+                                    "watching"
+                                } else {
+                                    "idle"
+                                }
+                            }
+                        };
+                        let error_msg = match &state {
+                            ConfigIdentityState::Corrupted(e) => Some(e.clone()),
+                            _ => None,
+                        };
+                        rows.push(serde_json::json!({
+                            "name": name,
+                            "mode": mode,
+                            "status": status,
+                            "config_path": canon_cfg.to_string_lossy(),
+                            "email": email,
+                            "mailbox_id": mailbox_id,
+                            "archived": archived,
+                            "archived_at_ms": archived_at_ms,
+                            "last_activity_ms": last_activity_ms,
+                            "receiver": receiver,
+                            "error": error_msg,
+                        }));
+                    }
+                    Err(err_msg) => {
+                        rows.push(serde_json::json!({
+                            "name": name,
+                            "mode": "unknown",
+                            "status": "corrupted",
+                            "config_path": serde_json::Value::Null,
+                            "email": serde_json::Value::Null,
+                            "mailbox_id": serde_json::Value::Null,
+                            "archived": false,
+                            "archived_at_ms": serde_json::Value::Null,
+                            "last_activity_ms": serde_json::Value::Null,
+                            "receiver": serde_json::Value::Null,
+                            "error": err_msg,
+                        }));
+                    }
+                }
+            }
+            Ok(serde_json::json!({
+                "profiles_dir": profiles_root.to_string_lossy(),
+                "profiles": rows,
+            }))
+        }
+        "link" => {
+            let name_raw = positionals
+                .get(1)
+                .ok_or("usage: `agpop profile link <name> --config <path/to/identity.json> [--force]`")?;
+            let profile_name = validate_profile_name(name_raw)?;
+            let raw_config = flag_val(args, "--config")
+                .ok_or("`agpop profile link` requires `--config <path>`")?;
+            if raw_config.trim().is_empty() {
+                return Err("option `--config` path cannot be empty".into());
+            }
+            let raw_target = Path::new(&raw_config);
+            reject_symlink_if_exists(raw_target, "target identity.json")?;
+            let canon_target = resolve_os_canonical_path(raw_target)?;
+            reject_symlink_if_exists(&canon_target, "target identity.json")?;
+
+            let ident = read_identity_readonly(&canon_target).map_err(|e| match e {
+                ReadIdentityError::NotFound => format!(
+                    "cannot link profile '{profile_name}': target '{}' does not exist",
+                    canon_target.display()
+                ),
+                ReadIdentityError::Io(m) | ReadIdentityError::Corrupted(m) => {
+                    format!("cannot link profile '{profile_name}': {m}")
+                }
+            })?;
+            if let Some(spec) = resolve_identity_constraint(args)? {
+                let actual = validate_local_identity_email(ident.email.as_deref()).map_err(|_| {
+                    format!(
+                        "cannot verify `--identity {}` while linking '{}': target identity is pending/unclaimed",
+                        spec.display_str(),
+                        canon_target.display()
+                    )
+                })?;
+                if !spec.matches_email(&actual) {
+                    return Err(format_identity_mismatch_err(
+                        &spec,
+                        &actual,
+                        &canon_target,
+                        ConfigSource::Flag,
+                    )
+                    .into());
+                }
+            }
+
+            reject_symlink_if_exists(&profiles_root, "profiles root")?;
+            let dir = profiles_root.join(&profile_name);
+            reject_symlink_if_exists(&dir, "profile directory")?;
+            if let Ok(meta) = fs::symlink_metadata(&dir) {
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "profile path '{}' exists and is not a directory",
+                        dir.display()
+                    )
+                    .into());
+                }
+            }
+            let managed_path = dir.join("identity.json");
+            let link_path = dir.join("link.json");
+            reject_symlink_if_exists(&managed_path, "profile identity.json")?;
+            reject_symlink_if_exists(&link_path, "profile link.json")?;
+
+            if managed_path.exists() {
+                return Err(format!(
+                    "cannot link profile '{profile_name}': managed profile identity '{}' already exists",
+                    managed_path.display()
+                )
+                .into());
+            }
+            let canon_managed = resolve_os_canonical_path(&managed_path)?;
+            if canon_target == canon_managed {
+                return Err(format!(
+                    "cannot link profile '{profile_name}' to its own managed path '{}'",
+                    canon_managed.display()
+                )
+                .into());
+            }
+
+            let force = args.iter().any(|a| a == "--force");
+            let target_str = canon_target.to_string_lossy().into_owned();
+            if link_path.exists() {
+                let (existing_canon, is_linked) =
+                    resolve_profile_config_path_in_root(&profiles_root, &profile_name)?;
+                if is_linked && existing_canon == canon_target {
+                    return Ok(serde_json::json!({
+                        "status": "linked",
+                        "changed": false,
+                        "name": profile_name,
+                        "config_path": target_str,
+                        "email": ident.email,
+                        "mailbox_id": ident.id,
+                    }));
+                }
+                if !force {
+                    return Err(format!(
+                        "profile '{profile_name}' is already linked to '{}' (pass `--force` to relink to '{}')",
+                        existing_canon.display(),
+                        canon_target.display()
+                    )
+                    .into());
+                }
+            }
+
+            ensure_private_dir(&dir)?;
+            let rec = ProfileLinkRecord {
+                schema_version: 1,
+                config_path: target_str.clone(),
+                linked_at_ms: now_ms(),
+            };
+            let bytes = serde_json::to_vec_pretty(&rec)?;
+            write_private_file_atomic(&link_path, &bytes).map_err(|e| format!("{e}"))?;
+            Ok(serde_json::json!({
+                "status": "linked",
+                "changed": true,
+                "name": profile_name,
+                "config_path": target_str,
+                "email": ident.email,
+                "mailbox_id": ident.id,
+            }))
+        }
+        "unlink" => {
+            let name_raw = positionals
+                .get(1)
+                .ok_or("usage: `agpop profile unlink <name>`")?;
+            let profile_name = validate_profile_name(name_raw)?;
+            reject_symlink_if_exists(&profiles_root, "profiles root")?;
+            let dir = profiles_root.join(&profile_name);
+            reject_symlink_if_exists(&dir, "profile directory")?;
+            let managed_path = dir.join("identity.json");
+            let link_path = dir.join("link.json");
+            reject_symlink_if_exists(&managed_path, "profile identity.json")?;
+            reject_symlink_if_exists(&link_path, "profile link.json")?;
+
+            if managed_path.exists() {
+                return Err(format!(
+                    "cannot unlink managed profile '{profile_name}' ('{}'); use `agpop profile archive {profile_name}` instead",
+                    managed_path.display()
+                )
+                .into());
+            }
+            if !link_path.exists() {
+                return Err(format!("linked profile '{profile_name}' does not exist").into());
+            }
+            fs::remove_file(&link_path)?;
+            let _ = fs::remove_dir(&dir);
+            Ok(serde_json::json!({
+                "status": "unlinked",
+                "name": profile_name,
+            }))
+        }
+        "archive" | "unarchive" => {
+            let (canon_config, config_source) = resolve_config_with_source_and_extra_profile(
+                args,
+                positionals.get(1).map(String::as_str),
+            )?;
+            let identity_constraint = resolve_identity_constraint(args)?;
+            let mut ident = read_identity_readonly(&canon_config).map_err(|e| match e {
+                ReadIdentityError::NotFound => format!(
+                    "identity not initialized at '{}' (source={})",
+                    canon_config.display(),
+                    config_source.as_str()
+                ),
+                ReadIdentityError::Io(m) | ReadIdentityError::Corrupted(m) => m,
+            })?;
+            let ready_owner_owned = match (
+                ident.id,
+                validate_local_identity_email(ident.email.as_deref()).ok(),
+                ident
+                    .token
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                    .is_some(),
+            ) {
+                (Some(id), Some(email), true) => Some((email, id)),
+                _ => None,
+            };
+            if let Some(ref spec) = identity_constraint {
+                if let Some((ref actual_email, _)) = ready_owner_owned {
+                    if !spec.matches_email(actual_email) {
+                        return Err(format_identity_mismatch_err(
+                            spec,
+                            actual_email,
+                            &canon_config,
+                            config_source,
+                        )
+                        .into());
+                    }
+                } else {
+                    return Err(format!(
+                        "identity mismatch: requested '{}', but '{}' (source={}) is still pending/unclaimed",
+                        spec.display_str(),
+                        canon_config.display(),
+                        config_source.as_str()
+                    )
+                    .into());
+                }
+            }
+
+            let target_archived = act == "archive";
+            if target_archived {
+                if let Some(recv) = detect_live_receiver_for_mailbox(
+                    &canon_config,
+                    ready_owner_owned
+                        .as_ref()
+                        .map(|(e, id)| (e.as_str(), *id)),
+                    &norm_server,
+                    lock_dir.as_deref(),
+                    &lock_snapshot,
+                )? {
+                    let pid_label = if recv.pid > 0 {
+                        recv.pid.to_string()
+                    } else {
+                        "unknown".to_string()
+                    };
+                    return Err(format!(
+                        "refusing to archive mailbox '{}': active receiver (mode={}, pid={pid_label}) holds daemon/consumer lock; stop the receiver before archiving",
+                        ident.email.as_deref().unwrap_or("<pending>"),
+                        recv.mode
+                    )
+                    .into());
+                }
+            }
+
+            let changed = if target_archived {
+                if ident.archived && ident.archived_at_ms.is_some() {
+                    false
+                } else {
+                    ident.archived = true;
+                    ident.archived_at_ms = Some(ident.archived_at_ms.unwrap_or_else(now_ms));
+                    save_identity(&canon_config, &ident)?;
+                    true
+                }
+            } else if ident.archived || ident.archived_at_ms.is_some() {
+                ident.archived = false;
+                ident.archived_at_ms = None;
+                save_identity(&canon_config, &ident)?;
+                true
+            } else {
+                false
+            };
+
+            Ok(serde_json::json!({
+                "status": if target_archived { "archived" } else { "active" },
+                "changed": changed,
+                "config_path": canon_config.to_string_lossy(),
+                "email": ident.email,
+                "mailbox_id": ident.id,
+                "archived": ident.archived,
+                "archived_at_ms": ident.archived_at_ms,
+            }))
+        }
+        other => Err(format!(
+            "unknown profile action '{other}' (expected list, link, unlink, archive, or unarchive)"
+        )
+        .into()),
+    }
 }
 
 fn normalize_server_for_lock_key(server_endpoint: Option<&str>, server_addr: SocketAddr) -> String {
@@ -3885,6 +4753,7 @@ fn verify_daemon_argv_strict(
         "--inbox-dir",
         "--server",
         "--config",
+        "--as",
         "--identity",
     ];
     const BOOL_FLAGS: &[&str] = &["--forever", "--once", "--sink-only", "--handoff-json"];
@@ -4946,6 +5815,7 @@ async fn cmd_wait_or_pop_detailed_with_diag(
         &ConfigIdentityState::Ready {
             id,
             email: own_email_norm.clone(),
+            archived: false,
         },
     ) {
         privkey_bytes.zeroize();
@@ -11221,6 +12091,8 @@ mod tests {
             pending_team_only: None,
             pending_team_role: None,
             pending_team_card: None,
+            archived: false,
+            archived_at_ms: None,
         };
         save_identity(&cfg, &ident).unwrap();
 
@@ -13865,8 +14737,12 @@ mod tests {
         let _ = fs::remove_dir_all(&ws);
     }
 
+    static PREFLIGHT_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn test_identity_binding_preflight_env_and_zero_dns_suite() {
+        let _env_lock = PREFLIGHT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -13879,6 +14755,8 @@ mod tests {
         impl EnvCwdGuard {
             fn enter() -> Self {
                 let keys = [
+                    "AGPOP_HOME",
+                    "AGPOP_PROFILE",
                     "AGPOP_IDENTITY",
                     "AGPOP_CONFIG",
                     "AGPOP_INBOX_DIR",
@@ -13951,21 +14829,46 @@ mod tests {
 
         std::env::set_current_dir(ws.join("shared_root")).unwrap();
 
-        // 1. Legacy identity in CWD + worker standard inbox (non-existent, then empty) -> fail with 0 DNS & 0 disk write
+        // 1. Bare invocation in CWD (even with legacy rootbot in ./.agpop) must fail closed,
+        //    and explicit --config rootbot + worker standard inbox must fail ownership check with 0 DNS & 0 disk write.
         for create_empty in [false, true] {
             if create_empty {
                 fs::create_dir_all(&worker_inbox).unwrap();
             }
             let dns_calls = Arc::new(AtomicUsize::new(0));
             let dns_clone = dns_calls.clone();
-            let argv = vec![
+            let bare_argv = vec![
                 "agpop".to_string(),
                 "wait".to_string(),
                 "--once".to_string(),
                 "--inbox-dir".to_string(),
                 worker_inbox.to_string_lossy().into_owned(),
             ];
-            let err = resolve_cli_execution_context_with_resolver("wait", &argv, |_, _| {
+            let bare_err = resolve_cli_execution_context_with_resolver("wait", &bare_argv, |_, _| {
+                let c = dns_clone.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok("127.0.0.1:1".parse().unwrap())
+                }
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                bare_err.contains("no mailbox identity selected"),
+                "unexpected bare err: {bare_err}"
+            );
+
+            let explicit_argv = vec![
+                "agpop".to_string(),
+                "wait".to_string(),
+                "--once".to_string(),
+                "--config".to_string(),
+                rootbot_cfg.to_string_lossy().into_owned(),
+                "--inbox-dir".to_string(),
+                worker_inbox.to_string_lossy().into_owned(),
+            ];
+            let err = resolve_cli_execution_context_with_resolver("wait", &explicit_argv, |_, _| {
                 let c = dns_clone.clone();
                 async move {
                     c.fetch_add(1, Ordering::SeqCst);
@@ -13997,6 +14900,7 @@ mod tests {
             &ConfigIdentityState::Ready {
                 id: 202,
                 email: "worker-a1b2@mail.sealedbyte.com".to_string(),
+                archived: false,
             },
             &resolve_os_canonical_path(&incomplete_dir.join("inbox")).unwrap(),
         )
@@ -14844,6 +15748,473 @@ mod tests {
             wz_err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
             Some(std::io::ErrorKind::WriteZero)
         );
+    }
+
+    #[test]
+    fn test_explicit_identity_profiles_and_archived_unit_suite() {
+        let _env_lock = PREFLIGHT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+        struct ProfileEnvGuard {
+            saved: Vec<(&'static str, Option<String>)>,
+        }
+        impl ProfileEnvGuard {
+            fn enter() -> Self {
+                let keys = [
+                    "AGPOP_HOME",
+                    "AGPOP_PROFILE",
+                    "AGPOP_CONFIG",
+                    "AGPOP_IDENTITY",
+                    "AGPOP_INBOX_DIR",
+                ];
+                let saved = keys
+                    .iter()
+                    .map(|&k| {
+                        let old = std::env::var(k).ok();
+                        std::env::remove_var(k);
+                        (k, old)
+                    })
+                    .collect();
+                Self { saved }
+            }
+            fn set(&self, k: &str, v: &str) {
+                std::env::set_var(k, v);
+            }
+            fn remove(&self, k: &str) {
+                std::env::remove_var(k);
+            }
+        }
+        impl Drop for ProfileEnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in &self.saved {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let _guard = ProfileEnvGuard::enter();
+        let ws = std::env::temp_dir().join(format!(
+            "agpop_v011_profiles_unit_{}_{}",
+            std::process::id(),
+            OsRng.next_u64()
+        ));
+        let _ = fs::remove_dir_all(&ws);
+        let agpop_home = ws.join("agpop_home");
+
+        // 1. Relative AGPOP_HOME must fail for both locks & profiles roots
+        assert!(
+            resolve_consumer_lock_dir_from_override(Some(".agpop-home"))
+                .unwrap_err()
+                .contains("absolute")
+        );
+        assert!(
+            resolve_profiles_root_dir_from_override(Some(".agpop-home"))
+                .unwrap_err()
+                .contains("absolute")
+        );
+        _guard.set("AGPOP_HOME", agpop_home.to_str().unwrap());
+
+        // 2. Profile name & CLI normalization / validation
+        assert_eq!(validate_profile_name("opcgpta").unwrap(), "opcgpta");
+        assert_eq!(validate_profile_name("agent_01-a").unwrap(), "agent_01-a");
+        for bad in ["", "BadUpper", "foo.bar", "foo/bar", "a@b", "-bad"] {
+            assert!(validate_profile_name(bad).is_err(), "expected invalid: {bad}");
+        }
+        assert!(validate_profile_name(&"a".repeat(33)).is_err());
+
+        let norm_leading = normalize_cli_argv(&[
+            "agpop".into(),
+            "--as".into(),
+            "reviewer".into(),
+            "pop".into(),
+        ])
+        .unwrap();
+        assert_eq!(norm_leading, vec!["agpop", "pop", "--as", "reviewer"]);
+        assert!(validate_subcommand_args("pop", &norm_leading).is_ok());
+
+        let norm_help = normalize_cli_argv(&[
+            "agpop".into(),
+            "--as".into(),
+            "reviewer".into(),
+            "--help".into(),
+        ])
+        .unwrap();
+        assert_eq!(norm_help, vec!["agpop", "help"]);
+        assert!(normalize_cli_argv(&["agpop".into(), "--as".into()]).is_err());
+        assert!(normalize_cli_argv(&["agpop".into(), "--as".into(), "reviewer".into()]).is_err());
+        assert!(normalize_cli_argv(&["agpop".into(), "--as".into(), "--wait".into()]).is_err());
+
+        // init --as default prefix logic
+        assert_eq!(
+            resolve_active_profile_name_for_default_prefix(&[
+                "agpop".into(),
+                "init".into(),
+                "--as".into(),
+                "reviewer".into(),
+            ])
+            .unwrap(),
+            Some("reviewer".to_string())
+        );
+        assert_eq!(
+            resolve_active_profile_name_for_default_prefix(&[
+                "agpop".into(),
+                "init".into(),
+                "--as".into(),
+                "agent_01".into(),
+            ])
+            .unwrap(),
+            None
+        );
+
+        // validate_subcommand_args for pop --allow-archived & profile commands
+        assert!(
+            validate_subcommand_args(
+                "pop",
+                &[
+                    "agpop".into(),
+                    "pop".into(),
+                    "--as".into(),
+                    "reviewer".into(),
+                    "--allow-archived".into(),
+                ],
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_subcommand_args("profile", &["agpop".into(), "profile".into(), "list".into()])
+                .is_ok()
+        );
+        assert!(
+            validate_subcommand_args(
+                "profile",
+                &[
+                    "agpop".into(),
+                    "profile".into(),
+                    "list".into(),
+                    "extra".into(),
+                ],
+            )
+            .is_err()
+        );
+
+        // 3. Bare command must fail closed when no selector is provided
+        let bare_err = resolve_config_with_source(&["agpop".into(), "pop".into()]).unwrap_err();
+        assert!(bare_err.contains("no mailbox identity selected"));
+
+        // 4. Dual-mode profiles: managed `reviewer` + linked `linkedbot`
+        let managed_cfg = agpop_home.join("profiles/reviewer/identity.json");
+        let mut rev_ident = generate_fresh_identity("reviewer");
+        rev_ident.id = Some(911);
+        rev_ident.email = Some("reviewer-r1a2@mail.sealedbyte.com".to_string());
+        rev_ident.token = Some("tok_rev".to_string());
+        save_identity(&managed_cfg, &rev_ident).unwrap();
+
+        let ws_linked_cfg = ws.join("sandbox_ws/.agpop/identity.json");
+        let mut link_ident = generate_fresh_identity("linkedbot");
+        link_ident.id = Some(912);
+        link_ident.email = Some("linkedbot-l1b2@mail.sealedbyte.com".to_string());
+        link_ident.token = Some("tok_link".to_string());
+        save_identity(&ws_linked_cfg, &link_ident).unwrap();
+
+        let dummy_srv: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        // Linking to missing target fails
+        let link_missing = cmd_profile(
+            "link",
+            &["link".into(), "badlink".into()],
+            &[
+                "agpop".into(),
+                "profile".into(),
+                "link".into(),
+                "badlink".into(),
+                "--config".into(),
+                ws.join("missing/identity.json").to_string_lossy().into_owned(),
+            ],
+            "127.0.0.1:8080",
+            dummy_srv,
+        );
+        assert!(link_missing.is_err());
+
+        // Link `linkedbot` cleanly, verify idempotent relink, and reject overwrite without --force
+        let link_args = vec![
+            "agpop".to_string(),
+            "profile".to_string(),
+            "link".to_string(),
+            "linkedbot".to_string(),
+            "--config".to_string(),
+            ws_linked_cfg.to_string_lossy().into_owned(),
+        ];
+        let linked1 = cmd_profile(
+            "link",
+            &["link".into(), "linkedbot".into()],
+            &link_args,
+            "127.0.0.1:8080",
+            dummy_srv,
+        )
+        .unwrap();
+        assert_eq!(linked1["status"], "linked");
+        assert_eq!(linked1["changed"], true);
+
+        let linked2 = cmd_profile(
+            "link",
+            &["link".into(), "linkedbot".into()],
+            &link_args,
+            "127.0.0.1:8080",
+            dummy_srv,
+        )
+        .unwrap();
+        assert_eq!(linked2["changed"], false);
+
+        // Cannot unlink managed profile
+        assert!(
+            cmd_profile(
+                "unlink",
+                &["unlink".into(), "reviewer".into()],
+                &[
+                    "agpop".into(),
+                    "profile".into(),
+                    "unlink".into(),
+                    "reviewer".into(),
+                ],
+                "127.0.0.1:8080",
+                dummy_srv,
+            )
+            .is_err()
+        );
+
+        // 5. Canonical-path equivalence matrix
+        let canon_rev = resolve_os_canonical_path(&managed_cfg).unwrap();
+        let canon_linked = resolve_os_canonical_path(&ws_linked_cfg).unwrap();
+
+        _guard.set("AGPOP_PROFILE", "reviewer");
+        let (p_same, s_same) = resolve_config_with_source(&[
+            "agpop".into(),
+            "pop".into(),
+            "--as".into(),
+            "reviewer".into(),
+        ])
+        .unwrap();
+        assert_eq!(p_same, canon_rev);
+        assert_eq!(s_same, ConfigSource::ProfileFlag);
+
+        _guard.set("AGPOP_CONFIG", canon_rev.to_str().unwrap());
+        let (p_exec, _) =
+            resolve_config_with_source(&["agpop".into(), "inbox".into(), "list".into()]).unwrap();
+        assert_eq!(p_exec, canon_rev);
+
+        // Mismatch across any two selectors must fail closed
+        assert!(
+            resolve_config_with_source(&[
+                "agpop".into(),
+                "pop".into(),
+                "--as".into(),
+                "linkedbot".into(),
+            ])
+            .unwrap_err()
+            .contains("config selector conflict")
+        );
+        assert!(
+            resolve_config_with_source(&[
+                "agpop".into(),
+                "pop".into(),
+                "--config".into(),
+                canon_linked.to_str().unwrap().into(),
+            ])
+            .unwrap_err()
+            .contains("config selector conflict")
+        );
+        _guard.set("AGPOP_CONFIG", canon_linked.to_str().unwrap());
+        assert!(
+            resolve_config_with_source(&["agpop".into(), "pop".into()])
+                .unwrap_err()
+                .contains("config selector conflict")
+        );
+        _guard.remove("AGPOP_CONFIG");
+        _guard.remove("AGPOP_PROFILE");
+
+        // Linked profile equivalence: AGPOP_PROFILE=linkedbot + --config ws_linked_cfg
+        _guard.set("AGPOP_PROFILE", "linkedbot");
+        let (p_link_eq, _) = resolve_config_with_source(&[
+            "agpop".into(),
+            "status".into(),
+            "--config".into(),
+            canon_linked.to_str().unwrap().into(),
+        ])
+        .unwrap();
+        assert_eq!(p_link_eq, canon_linked);
+        _guard.remove("AGPOP_PROFILE");
+
+        // 6. Consumer lock blocks archive, `profile list` reports `watching` -> `idle` -> `archived`
+        let lock_dir = resolve_consumer_lock_dir().unwrap();
+        let norm_srv = normalize_server_for_lock_key(Some("127.0.0.1:8080"), dummy_srv);
+        let lock_guard = acquire_consumer_lock_in_dir(
+            &lock_dir,
+            &norm_srv,
+            912,
+            "linkedbot-l1b2@mail.sealedbyte.com",
+            "wait --once",
+            &canon_linked,
+        )
+        .unwrap();
+
+        let listed_watching = cmd_profile(
+            "list",
+            &["list".into()],
+            &["agpop".into(), "profile".into(), "list".into()],
+            "127.0.0.1:8080",
+            dummy_srv,
+        )
+        .unwrap();
+        let arr_w = listed_watching["profiles"].as_array().unwrap();
+        assert_eq!(arr_w.len(), 2);
+        let lb_w = arr_w.iter().find(|r| r["name"] == "linkedbot").unwrap();
+        assert_eq!(lb_w["mode"], "linked");
+        assert_eq!(lb_w["status"], "watching");
+
+        assert!(
+            cmd_profile(
+                "archive",
+                &["archive".into(), "linkedbot".into()],
+                &[
+                    "agpop".into(),
+                    "profile".into(),
+                    "archive".into(),
+                    "linkedbot".into(),
+                ],
+                "127.0.0.1:8080",
+                dummy_srv,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("active receiver")
+        );
+        drop(lock_guard);
+
+        // Now archive `linkedbot`
+        let arch = cmd_profile(
+            "archive",
+            &["archive".into(), "linkedbot".into()],
+            &[
+                "agpop".into(),
+                "profile".into(),
+                "archive".into(),
+                "linkedbot".into(),
+            ],
+            "127.0.0.1:8080",
+            dummy_srv,
+        )
+        .unwrap();
+        assert_eq!(arch["archived"], true);
+        assert_eq!(arch["changed"], true);
+
+        // Verify persisted directly inside identity.json & legacy deserialization still defaults archived=false
+        let disk_ident = read_identity_readonly(&canon_linked).unwrap();
+        assert!(disk_ident.archived);
+        assert!(disk_ident.archived_at_ms.is_some());
+        let legacy_json = serde_json::json!({
+            "prefix": "old",
+            "privkey_hex": disk_ident.privkey_hex,
+            "pubkey_hex": disk_ident.pubkey_hex,
+            "ticket": null,
+            "id": 100,
+            "email": "old-a1b2@mail.sealedbyte.com",
+            "token": "tok_old"
+        });
+        let legacy_parsed: LocalIdentity = serde_json::from_value(legacy_json).unwrap();
+        assert!(!legacy_parsed.archived);
+        assert!(legacy_parsed.archived_at_ms.is_none());
+
+        // Archived enforcement blocks active commands via BOTH --as and --config
+        for sel in [
+            vec!["--as".to_string(), "linkedbot".to_string()],
+            vec![
+                "--config".to_string(),
+                canon_linked.to_string_lossy().into_owned(),
+            ],
+        ] {
+            for blocked_cmd in ["init", "send", "reply", "wait", "pop", "team", "allow"] {
+                let mut argv = vec!["agpop".to_string(), blocked_cmd.to_string()];
+                argv.extend(sel.clone());
+                let pos = if blocked_cmd == "team" {
+                    vec!["list".to_string()]
+                } else {
+                    Vec::new()
+                };
+                let err = preflight_local_context(blocked_cmd, &pos, &argv).unwrap_err();
+                assert!(
+                    err.contains("archived"),
+                    "cmd={blocked_cmd} sel={sel:?} unexpected err: {err}"
+                );
+            }
+            for allowed_cmd in ["status", "inbox"] {
+                let mut argv = vec!["agpop".to_string(), allowed_cmd.to_string()];
+                argv.extend(sel.clone());
+                let pos = if allowed_cmd == "inbox" {
+                    vec!["list".to_string()]
+                } else {
+                    Vec::new()
+                };
+                assert!(
+                    preflight_local_context(allowed_cmd, &pos, &argv).is_ok(),
+                    "cmd={allowed_cmd} sel={sel:?} should remain allowed while archived"
+                );
+            }
+            let mut pop_allow_argv = vec![
+                "agpop".to_string(),
+                "pop".to_string(),
+                "--allow-archived".to_string(),
+            ];
+            pop_allow_argv.extend(sel.clone());
+            assert!(preflight_local_context("pop", &[], &pop_allow_argv).is_ok());
+        }
+
+        // Unarchive & unlink (target workspace identity.json remains untouched)
+        let unarch = cmd_profile(
+            "unarchive",
+            &["unarchive".into()],
+            &[
+                "agpop".into(),
+                "profile".into(),
+                "unarchive".into(),
+                "--as".into(),
+                "linkedbot".into(),
+            ],
+            "127.0.0.1:8080",
+            dummy_srv,
+        )
+        .unwrap();
+        assert_eq!(unarch["archived"], false);
+        assert_eq!(unarch["changed"], true);
+
+        let raw_unarchived = fs::read_to_string(&canon_linked).unwrap();
+        assert!(!raw_unarchived.contains("\"archived\""));
+        assert!(
+            preflight_local_context(
+                "pop",
+                &[],
+                &["agpop".into(), "pop".into(), "--as".into(), "linkedbot".into()],
+            )
+            .is_ok()
+        );
+
+        let unlinked = cmd_profile(
+            "unlink",
+            &["unlink".into(), "linkedbot".into()],
+            &[
+                "agpop".into(),
+                "profile".into(),
+                "unlink".into(),
+                "linkedbot".into(),
+            ],
+            "127.0.0.1:8080",
+            dummy_srv,
+        )
+        .unwrap();
+        assert_eq!(unlinked["status"], "unlinked");
+        assert!(canon_linked.exists(), "unlink must not delete target identity.json");
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }
 

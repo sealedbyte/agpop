@@ -38,7 +38,10 @@ async fn waiting_process_survives_reset_and_503_but_honors_fatal_errors_and_dead
     relay.enqueue(make_signed_sealed_msg(&[11;32], "boss@mail.sealedbyte.com", &pk, &to, 123, 1_760_000_001_000, "Recovered mail", "payload"));
     let run = |args: &[&str]| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agpop"));
-        cmd.current_dir(&ws).args(args).args(["--server",&relay.addr.to_string()])
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&ws)
+            .args(args)
+            .args(["--config", ".agpop/identity.json", "--server", &relay.addr.to_string()])
             .stdout(Stdio::piped()).stderr(Stdio::piped());
         tokio::task::spawn_blocking(move || {
             let mut child=cmd.spawn().unwrap();
@@ -401,11 +404,14 @@ async fn test_wait_once_default_stdout_array_and_english_stderr_handoff() {
     let ws_clone = ws.clone();
     let srv_str = relay.addr.to_string();
     let out = tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_agpop"))
-            .current_dir(&ws_clone)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agpop"));
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&ws_clone)
             .args([
                 "wait",
                 "--once",
+                "--config",
+                ".agpop/identity.json",
                 "--inbox-dir",
                 "./custom_inbox",
                 "--webhook-token",
@@ -485,12 +491,15 @@ async fn test_wait_once_handoff_json_and_timeout_zero_messages() {
     let ws_clone = ws.clone();
     let srv_str = relay.addr.to_string();
     let out = tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_agpop"))
-            .current_dir(&ws_clone)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agpop"));
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&ws_clone)
             .args([
                 "wait",
                 "--once",
                 "--handoff-json",
+                "--config",
+                ".agpop/identity.json",
                 "--webhook-token",
                 secret_tok,
                 "--server",
@@ -558,9 +567,18 @@ async fn test_wait_once_handoff_json_and_timeout_zero_messages() {
     let ws_clone = ws.clone();
     let srv_str = relay.addr.to_string();
     let timeout_out = tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_agpop"))
-            .current_dir(&ws_clone)
-            .args(["wait", "--timeout", "1", "--server", &srv_str])
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agpop"));
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&ws_clone)
+            .args([
+                "wait",
+                "--timeout",
+                "1",
+                "--config",
+                ".agpop/identity.json",
+                "--server",
+                &srv_str,
+            ])
             .output()
             .unwrap()
     })
@@ -935,6 +953,7 @@ async fn test_exec_hook_explicit_config_reply_accept_with_default_mailbox_a_pres
 fn clear_agpop_env(cmd: &mut Command) {
     for k in [
         "AGPOP_HOME",
+        "AGPOP_PROFILE",
         "AGPOP_DAEMON_READY_FILE",
         "AGPOP_CONFIG",
         "AGPOP_IDENTITY",
@@ -993,6 +1012,35 @@ async fn test_redline_one_shared_root_legacy_identity_cannot_poll_worker_standar
         let sr = shared_root.clone();
         let w_in = worker_inbox.clone();
         let s = srv_str.clone();
+        let bare_out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.current_dir(&sr)
+                .args([
+                    "wait",
+                    "--once",
+                    "--inbox-dir",
+                    w_in.to_str().unwrap(),
+                    "--server",
+                    &s,
+                ])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(!bare_out.status.success(), "bare mode={mode} must fail closed");
+        assert!(bare_out.stdout.is_empty());
+        let bare_stderr = String::from_utf8_lossy(&bare_out.stderr);
+        assert!(
+            bare_stderr.contains("no mailbox identity selected"),
+            "bare stderr={bare_stderr}"
+        );
+
+        let sr = shared_root.clone();
+        let rc = rootbot_cfg.clone();
+        let w_in = worker_inbox.clone();
+        let s = srv_str.clone();
         let out = tokio::task::spawn_blocking(move || {
             let mut cmd = Command::new(bin);
             clear_agpop_env(&mut cmd);
@@ -1000,6 +1048,8 @@ async fn test_redline_one_shared_root_legacy_identity_cannot_poll_worker_standar
                 .args([
                     "wait",
                     "--once",
+                    "--config",
+                    rc.to_str().unwrap(),
                     "--inbox-dir",
                     w_in.to_str().unwrap(),
                     "--server",
@@ -1352,7 +1402,30 @@ async fn test_real_rearm_from_relaunch_argv_with_spaces_wrong_cwd_and_token_reda
     assert!(relaunch_argv.contains(&"--server".to_string()));
     assert!(relaunch_argv.contains(&target_email));
 
-    // Enqueue Round 2 mail and relaunch via relaunch_argv WHILE conflicting AGPOP_* env vars remain set!
+    // Conflicting AGPOP_CONFIG alongside relaunch_argv (--config worker) must fail closed
+    let wc_conflict = wrong_cwd.clone();
+    let argv_conflict = relaunch_argv.clone();
+    let d_cfg_conflict = decoy_cfg.clone();
+    let r_conflict = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&wc_conflict)
+            .env("AGPOP_CONFIG", &d_cfg_conflict)
+            .args(&argv_conflict)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!r_conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&r_conflict.stderr).contains("config selector conflict"),
+        "expected conflict error, got: {}",
+        String::from_utf8_lossy(&r_conflict.stderr)
+    );
+
+    // Enqueue Round 2 mail and relaunch via relaunch_argv WHILE conflicting AGPOP_SERVER / AGPOP_INBOX_DIR
+    // and matching AGPOP_CONFIG remain set from the wrong CWD!
     relay.enqueue(make_signed_sealed_msg(
         &[66u8; 32],
         "coord@mail.sealedbyte.com",
@@ -1366,14 +1439,14 @@ async fn test_real_rearm_from_relaunch_argv_with_spaces_wrong_cwd_and_token_reda
     let wc2 = wrong_cwd.clone();
     let argv2 = relaunch_argv.clone();
     let d_srv = decoy_srv_addr.to_string();
-    let d_cfg = decoy_cfg.clone();
+    let m_cfg = cfg_with_spaces.clone();
     let d_inb = decoy_inbox.clone();
     let r2 = tokio::task::spawn_blocking(move || {
         let mut cmd = Command::new(bin);
         clear_agpop_env(&mut cmd);
         cmd.current_dir(&wc2)
             .env("AGPOP_SERVER", &d_srv)
-            .env("AGPOP_CONFIG", &d_cfg)
+            .env("AGPOP_CONFIG", &m_cfg)
             .env("AGPOP_INBOX_DIR", &d_inb)
             .args(&argv2)
             .output()
@@ -1782,7 +1855,29 @@ async fn test_default_inbox_relaunch_argv_stays_pinned_under_conflicting_agpop_i
         "relaunch_argv must include --server: {relaunch_argv:?}"
     );
 
+    // Conflicting AGPOP_CONFIG alongside relaunch_argv must fail closed before polling
+    let argv_conflict = relaunch_argv.clone();
+    let dw_conflict = decoy_ws.clone();
+    let r_conflict = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&dw_conflict)
+            .env("AGPOP_CONFIG", dw_conflict.join(".agpop/identity.json"))
+            .args(&argv_conflict)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!r_conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&r_conflict.stderr).contains("config selector conflict"),
+        "unexpected conflict stderr: {}",
+        String::from_utf8_lossy(&r_conflict.stderr)
+    );
+
     // Round 2 runs with conflicting AGPOP_INBOX_DIR (other empty dir, then decoy's standard inbox)
+    // and matching AGPOP_CONFIG while wrong CWD contains decoy/.agpop/identity.json
     for (idx, conflicting_inbox) in [&other_empty_inbox, &decoy_ws.join(".agpop/inbox")]
         .into_iter()
         .enumerate()
@@ -1802,12 +1897,13 @@ async fn test_default_inbox_relaunch_argv_stays_pinned_under_conflicting_agpop_i
         let argv2 = relaunch_argv.clone();
         let ci = conflicting_inbox.clone();
         let dw = decoy_ws.clone();
+        let wc_match = worker_cfg.clone();
         let r2 = tokio::task::spawn_blocking(move || {
             let mut cmd = Command::new(bin);
             clear_agpop_env(&mut cmd);
             cmd.current_dir(&dw)
                 .env("AGPOP_INBOX_DIR", &ci)
-                .env("AGPOP_CONFIG", dw.join(".agpop/identity.json"))
+                .env("AGPOP_CONFIG", &wc_match)
                 .args(&argv2)
                 .output()
                 .unwrap()
@@ -2670,6 +2766,394 @@ async fn test_equivalent_endpoints_share_consumer_lock_and_relative_agpop_home_r
             dir.display()
         );
     }
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_v011_explicit_identity_profiles_exec_daemon_and_archived_lifecycle() {
+    let ws = unique_test_dir("v011_profiles_e2e");
+    let agpop_home = ws.join("agpop_home");
+    let shared_cwd = ws.join("shared_cwd");
+    let decoy_cfg = shared_cwd.join(".agpop/identity.json");
+    let _ = setup_identity_at(&decoy_cfg, 7300, "decoy");
+
+    // Managed profile `alpha` under <AGPOP_HOME>/profiles/alpha/identity.json
+    let cfg_alpha = agpop_home.join("profiles/alpha/identity.json");
+    let (email_alpha, pk_alpha) = setup_identity_at(&cfg_alpha, 7301, "alpha");
+
+    // Self-contained sandbox workspace `beta` linked via `agpop profile link`
+    let cfg_beta = ws.join("sandbox_beta/.agpop/identity.json");
+    let (email_beta, pk_beta) = setup_identity_at(&cfg_beta, 7302, "beta");
+
+    let relay_alpha = MockRelay::start(7301).await;
+    let relay_beta = MockRelay::start(7302).await;
+    let bin = env!("CARGO_BIN_EXE_agpop");
+    let srv_alpha = relay_alpha.addr.to_string();
+    let srv_beta = relay_beta.addr.to_string();
+
+    // 1. Bare commands fail closed from shared_cwd even with ./.agpop/identity.json present
+    for args in [
+        vec!["pop"],
+        vec!["status"],
+        vec!["inbox", "list"],
+        vec!["wait", "--once"],
+    ] {
+        let sc = shared_cwd.clone();
+        let sa = srv_alpha.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.current_dir(&sc)
+                .args(args)
+                .args(["--server", &sa])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("no mailbox identity selected"),
+            "unexpected bare stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(relay_alpha.udp_probes.load(Ordering::SeqCst), 0);
+
+    // 2. Link `beta`, test leading & trailing `--as` from shared_cwd
+    let ah = agpop_home.clone();
+    let cb = cfg_beta.clone();
+    let sc = shared_cwd.clone();
+    let link_out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&sc)
+            .env("AGPOP_HOME", &ah)
+            .args(["profile", "link", "beta", "--config", cb.to_str().unwrap()])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        link_out.status.success(),
+        "profile link failed: {}",
+        String::from_utf8_lossy(&link_out.stderr)
+    );
+
+    for argv in [
+        vec!["--as", "alpha", "inbox", "list"],
+        vec!["inbox", "list", "--as", "beta"],
+    ] {
+        let ah = agpop_home.clone();
+        let sc = shared_cwd.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.current_dir(&sc)
+                .env("AGPOP_HOME", &ah)
+                .args(argv)
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "[]");
+    }
+
+    // 3. `AGPOP_PROFILE=alpha` + `wait --once --exec` where child hook invokes `agpop inbox list`
+    //    (child inherits AGPOP_PROFILE=alpha + injected AGPOP_CONFIG + AGPOP_IDENTITY -> passes equivalence!)
+    let sender_seed = [88u8; 32];
+    relay_alpha.enqueue(make_signed_sealed_msg(
+        &sender_seed,
+        "coord@mail.sealedbyte.com",
+        &pk_alpha,
+        &email_alpha,
+        730101,
+        1_760_000_200_000,
+        "Profile Exec Test",
+        "Check child equivalence",
+    ));
+    let exec_marker = ws.join("exec_inbox_list.json");
+    #[cfg(not(windows))]
+    let hook_cmd = format!(
+        "'{}' inbox list > '{}'",
+        bin.replace('\'', "'\\''"),
+        exec_marker.to_string_lossy().replace('\'', "'\\''")
+    );
+    #[cfg(windows)]
+    let hook_cmd = format!("\"{bin}\" inbox list > \"{}\"", exec_marker.display());
+
+    let ah = agpop_home.clone();
+    let sc = shared_cwd.clone();
+    let sa = srv_alpha.clone();
+    let exec_out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&sc)
+            .env("AGPOP_HOME", &ah)
+            .env("AGPOP_PROFILE", "alpha")
+            .args(["wait", "--once", "--server", &sa, "--exec", &hook_cmd])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        exec_out.status.success(),
+        "AGPOP_PROFILE wait --exec failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&exec_out.stdout),
+        String::from_utf8_lossy(&exec_out.stderr)
+    );
+    let hook_inbox_raw = fs::read_to_string(&exec_marker).unwrap();
+    assert!(
+        hook_inbox_raw.contains("Profile Exec Test"),
+        "expected hook `agpop inbox list` output to succeed and show mail, got: {hook_inbox_raw}"
+    );
+
+    // 4. Live daemon started under `AGPOP_PROFILE=beta` passes verify_daemon_argv_strict,
+    //    `profile list` shows `watching`, `archive` refuses, and `daemon stop` shuts it down.
+    let ah = agpop_home.clone();
+    let sc = shared_cwd.clone();
+    let sb = srv_beta.clone();
+    let d_start = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&sc)
+            .env("AGPOP_HOME", &ah)
+            .env("AGPOP_PROFILE", "beta")
+            .args(["daemon", "start", "--sink-only", "--server", &sb])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        d_start.status.success(),
+        "daemon start under AGPOP_PROFILE failed: {}",
+        String::from_utf8_lossy(&d_start.stderr)
+    );
+
+    let ah = agpop_home.clone();
+    let sc = shared_cwd.clone();
+    let sb = srv_beta.clone();
+    let list_watching = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&sc)
+            .env("AGPOP_HOME", &ah)
+            .args(["profile", "list", "--server", &sb])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(list_watching.status.success());
+    let lw_json: serde_json::Value = serde_json::from_slice(&list_watching.stdout).unwrap();
+    let beta_row = lw_json["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "beta")
+        .unwrap();
+    assert_eq!(beta_row["mode"], "linked");
+    assert_eq!(beta_row["status"], "watching");
+
+    let ah = agpop_home.clone();
+    let sc = shared_cwd.clone();
+    let sb = srv_beta.clone();
+    let arch_while_live = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&sc)
+            .env("AGPOP_HOME", &ah)
+            .args(["profile", "archive", "beta", "--server", &sb])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!arch_while_live.status.success());
+    assert!(
+        String::from_utf8_lossy(&arch_while_live.stderr).contains("active receiver"),
+        "expected archive block while daemon live: {}",
+        String::from_utf8_lossy(&arch_while_live.stderr)
+    );
+
+    let ah = agpop_home.clone();
+    let sc = shared_cwd.clone();
+    let d_stop = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&sc)
+            .env("AGPOP_HOME", &ah)
+            .args(["--as", "beta", "daemon", "stop"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        d_stop.status.success(),
+        "daemon stop failed: {}",
+        String::from_utf8_lossy(&d_stop.stderr)
+    );
+
+    // 5. Archive `beta`, confirm native `identity.json` archived field blocks bare pop via --as & --config,
+    //    drain remaining mail via `pop --allow-archived`, then `unarchive` & `unlink`.
+    let ah = agpop_home.clone();
+    let sc = shared_cwd.clone();
+    let arch_ok = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&sc)
+            .env("AGPOP_HOME", &ah)
+            .args(["profile", "archive", "beta"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        arch_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&arch_ok.stderr)
+    );
+    let disk_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cfg_beta).unwrap()).unwrap();
+    assert_eq!(disk_json["archived"], true);
+
+    relay_beta.enqueue(make_signed_sealed_msg(
+        &sender_seed,
+        "coord@mail.sealedbyte.com",
+        &pk_beta,
+        &email_beta,
+        730201,
+        1_760_000_210_000,
+        "Final Mail Before Decommission",
+        "Drain me with --allow-archived",
+    ));
+
+    let probes_before = relay_beta.udp_probes.load(Ordering::SeqCst);
+    for sel in [
+        vec!["--as", "beta"],
+        vec!["--config", cfg_beta.to_str().unwrap()],
+    ] {
+        let ah = agpop_home.clone();
+        let sc = shared_cwd.clone();
+        let sb = srv_beta.clone();
+        let sel_owned: Vec<String> = sel.into_iter().map(String::from).collect();
+        let blocked = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.current_dir(&sc)
+                .env("AGPOP_HOME", &ah)
+                .args(["pop", "--server", &sb])
+                .args(&sel_owned)
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(!blocked.status.success());
+        assert!(String::from_utf8_lossy(&blocked.stderr).contains("archived"));
+    }
+    assert_eq!(relay_beta.udp_probes.load(Ordering::SeqCst), probes_before);
+
+    let ah = agpop_home.clone();
+    let sc = shared_cwd.clone();
+    let sb = srv_beta.clone();
+    let drain_out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&sc)
+            .env("AGPOP_HOME", &ah)
+            .args(["--as", "beta", "pop", "--allow-archived", "--server", &sb])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        drain_out.status.success(),
+        "pop --allow-archived failed: {}",
+        String::from_utf8_lossy(&drain_out.stderr)
+    );
+    let drained: Vec<CleartextMailPayload> =
+        serde_json::from_str(String::from_utf8(drain_out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].subject, "Final Mail Before Decommission");
+
+    let ah = agpop_home.clone();
+    let sc = shared_cwd.clone();
+    let unarch_out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&sc)
+            .env("AGPOP_HOME", &ah)
+            .args(["profile", "unarchive", "beta"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(unarch_out.status.success());
+
+    let ah = agpop_home.clone();
+    let sc = shared_cwd.clone();
+    let sb = srv_beta.clone();
+    let pop_after = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&sc)
+            .env("AGPOP_HOME", &ah)
+            .args(["--as", "beta", "pop", "--server", &sb])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        pop_after.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pop_after.stderr)
+    );
+    assert_eq!(String::from_utf8(pop_after.stdout).unwrap().trim(), "[]");
+
+    // Unlinking `beta` leaves workspace cfg_beta intact; unlinking managed `alpha` is refused
+    let ah = agpop_home.clone();
+    let sc = shared_cwd.clone();
+    let unlink_beta = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&sc)
+            .env("AGPOP_HOME", &ah)
+            .args(["profile", "unlink", "beta"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(unlink_beta.status.success());
+    assert!(cfg_beta.exists());
+
+    let ah = agpop_home.clone();
+    let sc = shared_cwd.clone();
+    let unlink_alpha = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.current_dir(&sc)
+            .env("AGPOP_HOME", &ah)
+            .args(["profile", "unlink", "alpha"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!unlink_alpha.status.success());
+    assert!(String::from_utf8_lossy(&unlink_alpha.stderr).contains("managed profile"));
 
     let _ = fs::remove_dir_all(&ws);
 }
