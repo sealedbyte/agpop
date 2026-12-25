@@ -5,10 +5,10 @@ use agentpop::crypto::{
     REGISTER_POW_BITS, RecipientToError, SUBJECT_EXCERPT_MAX_BYTES,
     compute_udp_probe_mac_with_wake, derive_ed25519_identity, format_rfc3339_utc,
     generate_logical_message_id, generate_uuid_v7, hash_token, is_dedicated_platform_domain,
-    sanitize_notification_excerpt, sanitize_notification_inline, seal_and_zeroize, sha256_hex,
-    sign_cleartext_mail, sign_ed25519, solve_register_challenge_pow, solve_register_pow,
-    unseal_message, utf8_safe_excerpt, validate_local_identity_email,
-    verify_persisted_cleartext_mail, verify_recipient_to_address,
+    sanitize_notification_excerpt, sanitize_notification_inline, seal_and_zeroize,
+    set_trusted_platform_roots, sha256_hex, sign_cleartext_mail, sign_ed25519,
+    solve_register_challenge_pow, solve_register_pow, unseal_message, utf8_safe_excerpt,
+    validate_local_identity_email, verify_persisted_cleartext_mail, verify_recipient_to_address,
 };
 #[cfg(test)]
 use agentpop::types::{SealedMessage, Tier, TierLimits};
@@ -212,6 +212,11 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let act = positionals.first().map(String::as_str).unwrap_or("status");
             cmd_auth_with_stdin(act, &args, &mut std::io::stdin())?;
         }
+        "config" => {
+            let act = positionals.first().map(String::as_str).unwrap_or("show");
+            let out = cmd_config(act, &positionals, &args)?;
+            emit_stdout_line(&serde_json::to_string_pretty(&out)?)?;
+        }
         "profile" => {
             let act = positionals.first().map(String::as_str).unwrap_or("list");
             let out = cmd_profile(act, &positionals, &args, &server_str, server_addr)?;
@@ -248,7 +253,7 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 env_host_label.as_deref(),
                 saved_host_label.as_deref(),
             )?;
-            let res = cmd_init_with_card(
+            let res = cmd_init_with_card_with_server(
                 server_addr,
                 &config_path,
                 &prefix,
@@ -259,6 +264,7 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 team_only,
                 role.as_deref(),
                 if card.is_empty() { None } else { Some(card) },
+                Some(server_str.as_str()),
             )
             .await;
             if let Some(ref mut pk) = pro_key {
@@ -568,9 +574,11 @@ fn print_usage() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "agpop v{AGPOP_VERSION} — Command-Line Email Client for AI Agents\n\
          Usage:\n  \
            agpop auth [login [--api-key-file <path> | --api-key-stdin] | status | logout]\n  \
+           agpop config [show | set-server <host[:port]> | unset-server | add-trusted-root <domain> | rm-trusted-root <domain> | clear-trusted-roots]\n  \
            agpop profile list [--server <host:port>]\n  \
            agpop profile link <name> --config <path> [--force]\n  \
            agpop profile unlink <name>\n  \
+           agpop profile set-server [<name>] --server <host[:port]> [--config <path>] [--identity <email|local_part>]\n  \
            agpop profile archive [<name>] [--config <path>] [--identity <email|local_part>]\n  \
            agpop profile unarchive [<name>] [--config <path>] [--identity <email|local_part>]\n  \
            agpop init (--as <profile> | --config <path>) [--prefix <name>] [--identity <email|local_part>] [--api-key-file <path> | --api-key-stdin | --anon] [--role <desc>] [--set <k=v>] [--no-env] [--host-label <lbl>] [--team-only] [--wait] [--force]\n  \
@@ -1441,6 +1449,49 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
             }
             Ok(pos)
         }
+        "config" => {
+            let pos = check_allowed_flags(args, 2, &["--server"], &[], 2)?;
+            let act = pos.first().map(String::as_str).unwrap_or("show");
+            match act {
+                "show" | "unset-server" | "clear-trusted-roots" => {
+                    if pos.len() > 1 {
+                        return Err(format!("unexpected positional argument '{}'", pos[1]));
+                    }
+                    if flag_val(args, "--server").is_some() {
+                        return Err(format!("`agpop config {act}` does not accept `--server`"));
+                    }
+                }
+                "set-server" => {
+                    let has_pos = pos.len() == 2;
+                    let has_flag = flag_val(args, "--server").is_some();
+                    if !has_pos && !has_flag {
+                        return Err(
+                            "usage: `agpop config set-server <host[:port]>`".to_string(),
+                        );
+                    }
+                    if has_pos && has_flag {
+                        return Err(
+                            "pass either positional `<host[:port]>` or `--server <host[:port]>` to `agpop config set-server`, not both"
+                                .to_string(),
+                        );
+                    }
+                }
+                "add-trusted-root" | "rm-trusted-root" => {
+                    if pos.len() != 2 {
+                        return Err(format!("usage: `agpop config {act} <domain>`"));
+                    }
+                    if flag_val(args, "--server").is_some() {
+                        return Err(format!("`agpop config {act}` does not accept `--server`"));
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "unknown config action '{act}' (expected show, set-server, unset-server, add-trusted-root, rm-trusted-root, or clear-trusted-roots)"
+                    ));
+                }
+            }
+            Ok(pos)
+        }
         "profile" => {
             let pos = check_allowed_flags(
                 args,
@@ -1489,6 +1540,17 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
                         return Err("`agpop profile unlink` only takes `<name>`".to_string());
                     }
                 }
+                "set-server" => {
+                    if args.iter().any(|a| a == "--force") {
+                        return Err("`agpop profile set-server` does not accept `--force`".to_string());
+                    }
+                    if flag_val(args, "--server").is_none() {
+                        return Err(
+                            "usage: `agpop profile set-server [<name>] --server <host[:port]>`"
+                                .to_string(),
+                        );
+                    }
+                }
                 "archive" | "unarchive" => {
                     if args.iter().any(|a| a == "--force") {
                         return Err(format!("`agpop profile {act}` does not accept `--force`"));
@@ -1496,7 +1558,7 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
                 }
                 _ => {
                     return Err(format!(
-                        "unknown profile action '{act}' (expected list, link, unlink, archive, or unarchive)"
+                        "unknown profile action '{act}' (expected list, link, unlink, set-server, archive, or unarchive)"
                     ));
                 }
             }
@@ -2442,7 +2504,7 @@ fn preflight_local_context(
     positionals: &[String],
     args: &[String],
 ) -> Result<PreflightContext, String> {
-    if matches!(subcmd, "auth" | "profile") {
+    if matches!(subcmd, "auth" | "profile" | "config") {
         let placeholder_cfg = resolve_agpop_home_root_from_override(None).unwrap_or_default();
         return Ok(PreflightContext {
             canon_config: placeholder_cfg,
@@ -2668,26 +2730,51 @@ where
     let positionals = validate_subcommand_args(subcmd, args)?;
     let preflight = preflight_local_context(subcmd, &positionals, args)?;
 
-    let raw_server = flag_val(args, "--server")
-        .or_else(|| std::env::var("AGPOP_SERVER").ok())
-        .unwrap_or_else(|| "mail.sealedbyte.com:443".to_string());
-    let raw_trimmed = raw_server
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/');
-    let server_str = if raw_trimmed.contains(':') {
-        raw_trimmed.to_string()
+    let (global_cfg, _) = load_global_client_config_best_effort();
+    let is_forced_init = subcmd == "init" && args.iter().any(|a| a == "--force");
+    let identity_server = if matches!(subcmd, "auth" | "profile" | "config") || is_forced_init {
+        None
     } else {
-        format!("{raw_trimmed}:443")
+        read_identity_readonly(&preflight.canon_config)
+            .ok()
+            .and_then(|ident| ident.server)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     };
-    let host_only = server_str
-        .rsplit_once(':')
-        .map(|(h, _)| h.trim_matches(['[', ']']).to_string())
-        .unwrap_or_else(|| server_str.clone());
+    let env_server = std::env::var("AGPOP_SERVER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let raw_server = flag_val(args, "--server")
+        .or(env_server)
+        .or(identity_server)
+        .or_else(|| global_cfg.default_server.clone())
+        .unwrap_or_else(|| DEFAULT_SERVER.to_string());
+    let server_str = normalize_server_spec(&raw_server)?;
+    let host_only = extract_server_host(&server_str);
     set_server_host(&host_only);
 
-    let is_local_only_cmd = matches!(subcmd, "inbox" | "auth" | "profile")
+    let mut effective_roots = global_cfg.trusted_roots;
+    if let Ok(env_roots) = std::env::var("AGPOP_TRUSTED_ROOTS") {
+        for part in env_roots.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                let norm_root = normalize_trusted_root(trimmed)?;
+                if !effective_roots.contains(&norm_root) {
+                    effective_roots.push(norm_root);
+                }
+            }
+        }
+    }
+    if let Ok(active_root) = normalize_trusted_root(&host_only) {
+        if !effective_roots.contains(&active_root) {
+            effective_roots.push(active_root);
+        }
+    }
+    set_trusted_platform_roots(effective_roots);
+
+    let is_local_only_cmd = matches!(subcmd, "inbox" | "auth" | "profile" | "config")
         || (subcmd == "daemon"
             && matches!(
                 positionals.first().map(String::as_str),
@@ -2988,6 +3075,7 @@ async fn cmd_init(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn cmd_init_with_card(
     server_addr: SocketAddr,
@@ -3001,6 +3089,40 @@ async fn cmd_init_with_card(
     role: Option<&str>,
     initial_card: Option<TeamCardPatch>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    cmd_init_with_card_with_server(
+        server_addr,
+        config_path,
+        prefix,
+        wait,
+        force,
+        pro_key,
+        api_key,
+        team_only,
+        role,
+        initial_card,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_init_with_card_with_server(
+    server_addr: SocketAddr,
+    config_path: &Path,
+    prefix: &str,
+    wait: bool,
+    force: bool,
+    pro_key: Option<&str>,
+    api_key: Option<&str>,
+    team_only: bool,
+    role: Option<&str>,
+    initial_card: Option<TeamCardPatch>,
+    bound_server: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let clean_bound_server = bound_server
+        .map(normalize_server_spec)
+        .transpose()
+        .map_err(Box::<dyn std::error::Error + Send + Sync>::from)?;
     let clean_role = match role {
         Some(r) => Some(validate_team_role_input(r)?),
         None => None,
@@ -3019,6 +3141,7 @@ async fn cmd_init_with_card(
 
     let fresh_with_mode = |pfx: &str| -> LocalIdentity {
         let mut id = generate_fresh_identity(pfx);
+        id.server = clean_bound_server.clone();
         id.reg_auth_mode = if api_key.is_some() {
             Some("api_key".to_string())
         } else if pro_key.is_none() {
@@ -3092,6 +3215,9 @@ async fn cmd_init_with_card(
 
     if api_key.is_some() {
         ident.reg_auth_mode = Some("api_key".to_string());
+    }
+    if ident.server.is_none() {
+        ident.server = clean_bound_server.clone();
     }
 
     if (team_only || has_team_card)
@@ -3881,6 +4007,230 @@ fn detect_live_receiver_for_mailbox(
     Ok(None)
 }
 
+fn default_global_config_schema_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GlobalClientConfig {
+    #[serde(default = "default_global_config_schema_version")]
+    schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trusted_roots: Vec<String>,
+}
+
+impl Default for GlobalClientConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            default_server: None,
+            trusted_roots: Vec::new(),
+        }
+    }
+}
+
+fn resolve_global_config_path() -> Result<PathBuf, String> {
+    let custom = non_empty_env_var("AGPOP_HOME")?;
+    Ok(resolve_agpop_home_root_from_override(custom.as_deref())?.join("config.json"))
+}
+
+fn load_global_client_config_strict_from_path(path: &Path) -> Result<GlobalClientConfig, String> {
+    if let Some(parent) = path.parent() {
+        reject_symlink_if_exists(parent, "agpop home directory")?;
+    }
+    reject_symlink_if_exists(path, "global config.json")?;
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(GlobalClientConfig::default());
+        }
+        Err(e) => {
+            return Err(format!(
+                "failed to read global config '{}': {e}",
+                path.display()
+            ));
+        }
+    };
+    let mut cfg: GlobalClientConfig = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "corrupted global config '{}': {e}",
+            path.display()
+        )
+    })?;
+    if cfg.schema_version != 1 {
+        return Err(format!(
+            "unsupported global config '{}' schema_version={}",
+            path.display(),
+            cfg.schema_version
+        ));
+    }
+    cfg.default_server = match cfg.default_server {
+        Some(ref s) if !s.trim().is_empty() => Some(normalize_server_spec(s)?),
+        _ => None,
+    };
+    let mut dedup_roots = Vec::new();
+    for raw_root in &cfg.trusted_roots {
+        if !raw_root.trim().is_empty() {
+            let norm = normalize_trusted_root(raw_root)?;
+            if !dedup_roots.contains(&norm) {
+                dedup_roots.push(norm);
+            }
+        }
+    }
+    cfg.trusted_roots = dedup_roots;
+    Ok(cfg)
+}
+
+fn load_global_client_config_best_effort() -> (GlobalClientConfig, Option<PathBuf>) {
+    let Ok(path) = resolve_global_config_path() else {
+        return (GlobalClientConfig::default(), None);
+    };
+    match load_global_client_config_strict_from_path(&path) {
+        Ok(cfg) => (cfg, Some(path)),
+        Err(_) => (GlobalClientConfig::default(), Some(path)),
+    }
+}
+
+fn save_global_client_config(path: &Path, cfg: &GlobalClientConfig) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        reject_symlink_if_exists(parent, "agpop home directory")?;
+        ensure_private_dir(parent)
+            .map_err(|e| format!("failed to prepare '{}': {e}", parent.display()))?;
+    }
+    reject_symlink_if_exists(path, "global config.json")?;
+    let bytes = serde_json::to_vec_pretty(cfg)
+        .map_err(|e| format!("failed to serialize global config: {e}"))?;
+    write_private_file_atomic(path, &bytes).map_err(|e| format!("{e}"))
+}
+
+fn cmd_config(
+    act: &str,
+    positionals: &[String],
+    args: &[String],
+) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+    let cfg_path = resolve_global_config_path()?;
+    let mut cfg = load_global_client_config_strict_from_path(&cfg_path)?;
+    let mut changed = false;
+
+    match act {
+        "show" => {}
+        "set-server" => {
+            let raw = flag_val(args, "--server")
+                .or_else(|| positionals.get(1).cloned())
+                .ok_or("usage: `agpop config set-server <host[:port]>`")?;
+            let norm = normalize_server_spec(&raw)?;
+            if cfg.default_server.as_deref() != Some(norm.as_str()) {
+                cfg.default_server = Some(norm);
+                save_global_client_config(&cfg_path, &cfg)?;
+                changed = true;
+            }
+        }
+        "unset-server" => {
+            if cfg.default_server.is_some() {
+                cfg.default_server = None;
+                save_global_client_config(&cfg_path, &cfg)?;
+                changed = true;
+            }
+        }
+        "add-trusted-root" => {
+            let raw = positionals
+                .get(1)
+                .ok_or("usage: `agpop config add-trusted-root <domain>`")?;
+            let root = normalize_trusted_root(raw)?;
+            if !cfg.trusted_roots.contains(&root) {
+                cfg.trusted_roots.push(root);
+                save_global_client_config(&cfg_path, &cfg)?;
+                changed = true;
+            }
+        }
+        "rm-trusted-root" => {
+            let raw = positionals
+                .get(1)
+                .ok_or("usage: `agpop config rm-trusted-root <domain>`")?;
+            let root = normalize_trusted_root(raw)?;
+            let before = cfg.trusted_roots.len();
+            cfg.trusted_roots.retain(|r| r != &root);
+            if cfg.trusted_roots.len() != before {
+                save_global_client_config(&cfg_path, &cfg)?;
+                changed = true;
+            }
+        }
+        "clear-trusted-roots" => {
+            if !cfg.trusted_roots.is_empty() {
+                cfg.trusted_roots.clear();
+                save_global_client_config(&cfg_path, &cfg)?;
+                changed = true;
+            }
+        }
+        other => {
+            return Err(format!(
+                "unknown config action '{other}' (expected show, set-server, unset-server, add-trusted-root, rm-trusted-root, or clear-trusted-roots)"
+            )
+            .into());
+        }
+    }
+
+    let env_server = std::env::var("AGPOP_SERVER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_server_spec(&s))
+        .transpose()?;
+    let (effective_default_server, effective_source) = if let Some(ref s) = env_server {
+        (s.clone(), "env:AGPOP_SERVER")
+    } else if let Some(ref s) = cfg.default_server {
+        (s.clone(), "config_json")
+    } else {
+        (DEFAULT_SERVER.to_string(), "builtin_default")
+    };
+    let mut env_roots = Vec::new();
+    if let Ok(raw_roots) = std::env::var("AGPOP_TRUSTED_ROOTS") {
+        for part in raw_roots.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                let norm = normalize_trusted_root(trimmed)?;
+                if !env_roots.contains(&norm) {
+                    env_roots.push(norm);
+                }
+            }
+        }
+    }
+
+    Ok(serde_json::json!({
+        "schema_version": cfg.schema_version,
+        "action": act,
+        "changed": changed,
+        "config_path": cfg_path.to_string_lossy(),
+        "default_server": cfg.default_server,
+        "effective_default_server": effective_default_server,
+        "effective_default_server_source": effective_source,
+        "trusted_roots": cfg.trusted_roots,
+        "env_server": env_server,
+        "env_trusted_roots": env_roots,
+    }))
+}
+
+fn resolve_profile_lock_server_and_addr(
+    ident_server: Option<&str>,
+    fallback_str: &str,
+    fallback_addr: SocketAddr,
+    explicit_server_override: bool,
+) -> (String, SocketAddr) {
+    if explicit_server_override {
+        return (fallback_str.to_string(), fallback_addr);
+    }
+    if let Some(raw) = ident_server.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(norm) = normalize_server_spec(raw) {
+            if let Ok(addr) = resolve_local_only_socket_addr(&norm) {
+                return (norm, addr);
+            }
+        }
+    }
+    (fallback_str.to_string(), fallback_addr)
+}
+
 fn cmd_profile(
     act: &str,
     positionals: &[String],
@@ -3889,7 +4239,7 @@ fn cmd_profile(
     server_addr: SocketAddr,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
     let profiles_root = resolve_profiles_root_dir()?;
-    let needs_lock_probe = matches!(act, "list" | "archive");
+    let needs_lock_probe = matches!(act, "list" | "archive" | "set-server");
     let lock_dir = if needs_lock_probe {
         resolve_consumer_lock_dir().ok()
     } else {
@@ -3903,7 +4253,10 @@ fn cmd_profile(
     } else {
         LiveConsumerLockSnapshot::default()
     };
-    let norm_server = normalize_server_for_lock_key(Some(server_str), server_addr);
+    let explicit_server_override = flag_val(args, "--server").is_some()
+        || std::env::var("AGPOP_SERVER")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
 
     match act {
         "list" => {
@@ -3934,9 +4287,17 @@ fn cmd_profile(
                     Ok((canon_cfg, is_linked)) => {
                         let mode = if is_linked { "linked" } else { "managed" };
                         let state = inspect_config_identity_state(&canon_cfg);
-                        let archived_at_ms = read_identity_readonly(&canon_cfg)
-                            .ok()
-                            .and_then(|i| i.archived_at_ms);
+                        let ident_ro = read_identity_readonly(&canon_cfg).ok();
+                        let archived_at_ms = ident_ro.as_ref().and_then(|i| i.archived_at_ms);
+                        let ident_server = ident_ro.as_ref().and_then(|i| i.server.clone());
+                        let (eff_srv_str, eff_srv_addr) = resolve_profile_lock_server_and_addr(
+                            ident_server.as_deref(),
+                            server_str,
+                            server_addr,
+                            explicit_server_override,
+                        );
+                        let prof_norm_server =
+                            normalize_server_for_lock_key(Some(&eff_srv_str), eff_srv_addr);
                         let last_activity_ms = read_last_activity_ms(&canon_cfg);
                         let (email, mailbox_id, archived, ready_owner_owned) = match &state {
                             ConfigIdentityState::Ready {
@@ -3961,7 +4322,7 @@ fn cmd_profile(
                             ready_owner_owned
                                 .as_ref()
                                 .map(|(e, id)| (e.as_str(), *id)),
-                            &norm_server,
+                            &prof_norm_server,
                             lock_dir.as_deref(),
                             &lock_snapshot,
                         )
@@ -3994,6 +4355,7 @@ fn cmd_profile(
                             "config_path": canon_cfg.to_string_lossy(),
                             "email": email,
                             "mailbox_id": mailbox_id,
+                            "server": ident_server,
                             "archived": archived,
                             "archived_at_ms": archived_at_ms,
                             "last_activity_ms": last_activity_ms,
@@ -4009,6 +4371,7 @@ fn cmd_profile(
                             "config_path": serde_json::Value::Null,
                             "email": serde_json::Value::Null,
                             "mailbox_id": serde_json::Value::Null,
+                            "server": serde_json::Value::Null,
                             "archived": false,
                             "archived_at_ms": serde_json::Value::Null,
                             "last_activity_ms": serde_json::Value::Null,
@@ -4171,7 +4534,7 @@ fn cmd_profile(
                 "name": profile_name,
             }))
         }
-        "archive" | "unarchive" => {
+        "archive" | "unarchive" | "set-server" => {
             let (canon_config, config_source) = resolve_config_with_source_and_extra_profile(
                 args,
                 positionals.get(1).map(String::as_str),
@@ -4219,6 +4582,72 @@ fn cmd_profile(
                 }
             }
 
+            let (lock_srv_str, lock_srv_addr) = if act == "set-server" && ident.server.is_none() {
+                let fallback_old = std::env::var("AGPOP_SERVER")
+                    .ok()
+                    .and_then(|s| normalize_server_spec(&s).ok())
+                    .or_else(|| load_global_client_config_best_effort().0.default_server)
+                    .unwrap_or_else(|| DEFAULT_SERVER.to_string());
+                let fallback_old_addr =
+                    resolve_local_only_socket_addr(&fallback_old).unwrap_or(server_addr);
+                (fallback_old, fallback_old_addr)
+            } else {
+                let lock_check_override = if act == "archive" {
+                    explicit_server_override
+                } else {
+                    false
+                };
+                resolve_profile_lock_server_and_addr(
+                    ident.server.as_deref(),
+                    server_str,
+                    server_addr,
+                    lock_check_override,
+                )
+            };
+            let prof_norm_server =
+                normalize_server_for_lock_key(Some(&lock_srv_str), lock_srv_addr);
+
+            if act == "set-server" {
+                let raw_new_srv = flag_val(args, "--server").ok_or(
+                    "usage: `agpop profile set-server [<name>] --server <host[:port]>`",
+                )?;
+                let norm_new_srv = normalize_server_spec(&raw_new_srv)?;
+                if let Some(recv) = detect_live_receiver_for_mailbox(
+                    &canon_config,
+                    ready_owner_owned
+                        .as_ref()
+                        .map(|(e, id)| (e.as_str(), *id)),
+                    &prof_norm_server,
+                    lock_dir.as_deref(),
+                    &lock_snapshot,
+                )? {
+                    let pid_label = if recv.pid > 0 {
+                        recv.pid.to_string()
+                    } else {
+                        "unknown".to_string()
+                    };
+                    return Err(format!(
+                        "refusing to change server for mailbox '{}': active receiver (mode={}, pid={pid_label}) holds daemon/consumer lock; stop the receiver first",
+                        ident.email.as_deref().unwrap_or("<pending>"),
+                        recv.mode
+                    )
+                    .into());
+                }
+                let changed = ident.server.as_deref() != Some(norm_new_srv.as_str());
+                if changed {
+                    ident.server = Some(norm_new_srv.clone());
+                    save_identity(&canon_config, &ident)?;
+                }
+                return Ok(serde_json::json!({
+                    "status": "updated",
+                    "changed": changed,
+                    "config_path": canon_config.to_string_lossy(),
+                    "email": ident.email,
+                    "mailbox_id": ident.id,
+                    "server": ident.server,
+                }));
+            }
+
             let target_archived = act == "archive";
             if target_archived {
                 if let Some(recv) = detect_live_receiver_for_mailbox(
@@ -4226,7 +4655,7 @@ fn cmd_profile(
                     ready_owner_owned
                         .as_ref()
                         .map(|(e, id)| (e.as_str(), *id)),
-                    &norm_server,
+                    &prof_norm_server,
                     lock_dir.as_deref(),
                     &lock_snapshot,
                 )? {
@@ -4268,12 +4697,13 @@ fn cmd_profile(
                 "config_path": canon_config.to_string_lossy(),
                 "email": ident.email,
                 "mailbox_id": ident.id,
+                "server": ident.server,
                 "archived": ident.archived,
                 "archived_at_ms": ident.archived_at_ms,
             }))
         }
         other => Err(format!(
-            "unknown profile action '{other}' (expected list, link, unlink, archive, or unarchive)"
+            "unknown profile action '{other}' (expected list, link, unlink, set-server, archive, or unarchive)"
         )
         .into()),
     }
@@ -5981,7 +6411,7 @@ async fn cmd_wait_or_pop_detailed_with_diag(
                                 let own_domain = own_email_norm
                                     .rsplit_once('@')
                                     .map(|(_, d)| d)
-                                    .unwrap_or("mail.sealedbyte.com")
+                                    .unwrap_or(DEFAULT_SERVER_HOST)
                                     .to_ascii_lowercase();
 
                                 // 1. Decrypt, verify recipient `to`, verify E2EE anti-replay + TOFU, and durably save
@@ -6785,7 +7215,7 @@ async fn cmd_allow(
                         .email
                         .as_deref()
                         .and_then(|e| e.rfind('@').map(|idx| e[idx..].to_string()))
-                        .unwrap_or_else(|| "@mail.sealedbyte.com".to_string());
+                        .unwrap_or_else(|| format!("@{DEFAULT_SERVER_HOST}"));
                     vec![default_dom]
                 } else {
                     Vec::new()
@@ -7446,7 +7876,7 @@ async fn cmd_send_with_options_and_meta_receipt(
         .email
         .as_deref()
         .and_then(|e| e.rsplit_once('@').map(|(_, d)| d))
-        .unwrap_or("mail.sealedbyte.com")
+        .unwrap_or(DEFAULT_SERVER_HOST)
         .to_ascii_lowercase();
 
     // Intercept Team handles (`@team`, `@<role>`, `@<role-tag>`) BEFORE domain routing so they
@@ -12131,6 +12561,7 @@ mod tests {
             pending_team_card: None,
             archived: false,
             archived_at_ms: None,
+            server: None,
         };
         save_identity(&cfg, &ident).unwrap();
 
@@ -16335,6 +16766,322 @@ mod tests {
             arch_bytes_before,
             "archived status check must not mutate identity.json"
         );
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn test_v012_configurable_server_config_five_tier_and_trusted_roots() {
+        let _env_lock = PREFLIGHT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+        struct V012EnvGuard {
+            saved: Vec<(&'static str, Option<String>)>,
+        }
+        impl V012EnvGuard {
+            fn enter() -> Self {
+                let keys = [
+                    "AGPOP_HOME",
+                    "AGPOP_PROFILE",
+                    "AGPOP_CONFIG",
+                    "AGPOP_IDENTITY",
+                    "AGPOP_INBOX_DIR",
+                    "AGPOP_SERVER",
+                    "AGPOP_TRUSTED_ROOTS",
+                ];
+                let saved = keys
+                    .iter()
+                    .map(|&k| {
+                        let old = std::env::var(k).ok();
+                        std::env::remove_var(k);
+                        (k, old)
+                    })
+                    .collect();
+                set_trusted_platform_roots(Vec::<String>::new());
+                Self { saved }
+            }
+            fn set(&self, k: &str, v: &str) {
+                std::env::set_var(k, v);
+            }
+            fn remove(&self, k: &str) {
+                std::env::remove_var(k);
+            }
+        }
+        impl Drop for V012EnvGuard {
+            fn drop(&mut self) {
+                set_trusted_platform_roots(Vec::<String>::new());
+                for (k, v) in &self.saved {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let _guard = V012EnvGuard::enter();
+        let ws = std::env::temp_dir().join(format!(
+            "agpop_v012_unit_{}_{}",
+            std::process::id(),
+            OsRng.next_u64()
+        ));
+        let _ = fs::remove_dir_all(&ws);
+        let agpop_home = ws.join("home");
+        _guard.set("AGPOP_HOME", agpop_home.to_str().unwrap());
+
+        // 1. Server & trusted-root normalization validation
+        assert_eq!(normalize_server_spec("mail.new.com").unwrap(), "mail.new.com:443");
+        assert_eq!(
+            normalize_server_spec("https://MAIL.New.com:8443/").unwrap(),
+            "mail.new.com:8443"
+        );
+        assert_eq!(normalize_server_spec("[::1]:9000").unwrap(), "[::1]:9000");
+        assert_eq!(normalize_server_spec("::1").unwrap(), "[::1]:443");
+        for bad in ["", "   ", "mail.new.com:0", "mail.new.com/v1", "u@mail.new.com", "a b:443"] {
+            assert!(normalize_server_spec(bad).is_err(), "expected invalid server: {bad}");
+        }
+        assert_eq!(normalize_trusted_root("mail.newdomain.com").unwrap(), "newdomain.com");
+        assert_eq!(normalize_trusted_root("@POP.AltCloud.org.").unwrap(), "altcloud.org");
+        for bad_root in ["", "localhost", "127.0.0.1", "singlelabel", "bad/root.com"] {
+            assert!(normalize_trusted_root(bad_root).is_err(), "expected invalid root: {bad_root}");
+        }
+
+        // 2. `agpop config` CLI validation & roundtrip persistence
+        assert!(validate_subcommand_args("config", &["agpop".into(), "config".into(), "show".into()]).is_ok());
+        assert!(validate_subcommand_args(
+            "config",
+            &["agpop".into(), "config".into(), "set-server".into(), "mail.example.org".into()]
+        )
+        .is_ok());
+        assert!(validate_subcommand_args(
+            "config",
+            &[
+                "agpop".into(),
+                "config".into(),
+                "set-server".into(),
+                "a.com".into(),
+                "--server".into(),
+                "b.com".into()
+            ]
+        )
+        .is_err());
+
+        let show0 = cmd_config("show", &["show".into()], &["agpop".into(), "config".into()]).unwrap();
+        assert_eq!(show0["effective_default_server"], DEFAULT_SERVER);
+        assert_eq!(show0["effective_default_server_source"], "builtin_default");
+
+        let set1 = cmd_config(
+            "set-server",
+            &["set-server".into(), "https://mail.global-default.example:8443/".into()],
+            &[
+                "agpop".into(),
+                "config".into(),
+                "set-server".into(),
+                "https://mail.global-default.example:8443/".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(set1["changed"], true);
+        assert_eq!(set1["default_server"], "mail.global-default.example:8443");
+        assert_eq!(set1["effective_default_server_source"], "config_json");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(agpop_home.join("config.json")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let r1 = cmd_config(
+            "add-trusted-root",
+            &["add-trusted-root".into(), "mail.newdomain.com".into()],
+            &["agpop".into(), "config".into(), "add-trusted-root".into(), "mail.newdomain.com".into()],
+        )
+        .unwrap();
+        assert_eq!(r1["changed"], true);
+        assert_eq!(r1["trusted_roots"], serde_json::json!(["newdomain.com"]));
+
+        // 3. Full 5-tier server priority verification
+        let prof_dir = agpop_home.join("profiles/alpha");
+        let prof_cfg = prof_dir.join("identity.json");
+        let mut alpha_ident = generate_fresh_identity("alpha");
+        alpha_ident.id = Some(8101);
+        alpha_ident.email = Some("alpha-a1b2@mail.sealedbyte.com".to_string());
+        alpha_ident.token = Some("tok_alpha".to_string());
+        alpha_ident.server = None;
+        save_identity(&prof_cfg, &alpha_ident).unwrap();
+
+        // Tier 4 (<AGPOP_HOME>/config.json) wins over Tier 5 built-in default
+        let ctx_t4 = resolve_cli_execution_context_with_resolver(
+            "pop",
+            &["agpop".into(), "pop".into(), "--as".into(), "alpha".into()],
+            |_, is_local| async move {
+                assert!(!is_local);
+                Ok("127.0.0.1:18443".parse().unwrap())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ctx_t4.server_str, "mail.global-default.example:8443");
+
+        // Tier 3 (identity.json .server) wins over Tier 4
+        alpha_ident.server = Some("mail.alpha-pinned.example:9443".to_string());
+        save_identity(&prof_cfg, &alpha_ident).unwrap();
+        let ctx_t3 = resolve_cli_execution_context_with_resolver(
+            "pop",
+            &["agpop".into(), "pop".into(), "--as".into(), "alpha".into()],
+            |_, _| async move { Ok("127.0.0.1:19443".parse().unwrap()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ctx_t3.server_str, "mail.alpha-pinned.example:9443");
+
+        // Exception: `init --force` skips old identity.json .server and falls back to Tier 4 config.json
+        let ctx_init_force = resolve_cli_execution_context_with_resolver(
+            "init",
+            &["agpop".into(), "init".into(), "--force".into(), "--as".into(), "alpha".into()],
+            |_, _| async move { Ok("127.0.0.1:18443".parse().unwrap()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ctx_init_force.server_str, "mail.global-default.example:8443");
+
+        // Tier 2 (AGPOP_SERVER) wins over Tier 3
+        _guard.set("AGPOP_SERVER", "mail.env-override.example:7443");
+        let ctx_t2 = resolve_cli_execution_context_with_resolver(
+            "pop",
+            &["agpop".into(), "pop".into(), "--as".into(), "alpha".into()],
+            |_, _| async move { Ok("127.0.0.1:17443".parse().unwrap()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ctx_t2.server_str, "mail.env-override.example:7443");
+
+        // Tier 1 (--server) wins over Tier 2
+        let ctx_t1 = resolve_cli_execution_context_with_resolver(
+            "pop",
+            &[
+                "agpop".into(),
+                "pop".into(),
+                "--as".into(),
+                "alpha".into(),
+                "--server".into(),
+                "cli-flag.example:6443".into(),
+            ],
+            |_, _| async move { Ok("127.0.0.1:16443".parse().unwrap()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ctx_t1.server_str, "cli-flag.example:6443");
+        _guard.remove("AGPOP_SERVER");
+
+        // Tier 5 (built-in default) when config.json unset and identity.server = None
+        cmd_config("unset-server", &["unset-server".into()], &["agpop".into(), "config".into(), "unset-server".into()]).unwrap();
+        alpha_ident.server = None;
+        save_identity(&prof_cfg, &alpha_ident).unwrap();
+        let ctx_t5 = resolve_cli_execution_context_with_resolver(
+            "pop",
+            &["agpop".into(), "pop".into(), "--as".into(), "alpha".into()],
+            |_, _| async move { Ok("127.0.0.1:443".parse().unwrap()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ctx_t5.server_str, DEFAULT_SERVER);
+
+        // 4. Cross-domain E2EE with `trusted_roots` (global config + AGPOP_TRUSTED_ROOTS)
+        _guard.set("AGPOP_TRUSTED_ROOTS", "alttransition.net");
+        let _ctx_roots = resolve_cli_execution_context_with_resolver(
+            "pop",
+            &["agpop".into(), "pop".into(), "--as".into(), "alpha".into()],
+            |_, _| async move { Ok("127.0.0.1:443".parse().unwrap()) },
+        )
+        .await
+        .unwrap();
+        assert!(is_dedicated_platform_domain("mail.sealedbyte.com", "mail.newdomain.com"));
+        assert!(is_dedicated_platform_domain("mail.sealedbyte.com", "pop.alttransition.net"));
+        assert!(!is_dedicated_platform_domain("mail.sealedbyte.com", "newdomain.com"));
+        // Unsigned message from `@mail.newdomain.com` to `@mail.sealedbyte.com` MUST be rejected
+        assert!(matches!(
+            verify_or_pin_sender_identity(
+                &prof_cfg,
+                "mail.sealedbyte.com",
+                "bot-z1z2@mail.newdomain.com",
+                None
+            ),
+            Err(SecurityStateError::Rejected(_))
+        ));
+        // Signed message from `@mail.newdomain.com` to `@mail.sealedbyte.com` passes & pins TOFU
+        let peer_sk = [0x44u8; 32];
+        let mut cross_msg = CleartextMailPayload {
+            from: "bot-z1z2@mail.newdomain.com".to_string(),
+            to: "alpha-a1b2@mail.sealedbyte.com".to_string(),
+            subject: "Cross Root".to_string(),
+            text: "Hello across domains".to_string(),
+            received_at_ms: 1_760_000_000_000,
+            ..Default::default()
+        };
+        sign_cleartext_mail(&peer_sk, &mut cross_msg);
+        assert!(verify_persisted_cleartext_mail(&cross_msg).is_ok());
+        assert!(verify_or_pin_sender_identity(
+            &prof_cfg,
+            "mail.sealedbyte.com",
+            "bot-z1z2@mail.newdomain.com",
+            cross_msg.sender_ed25519_pubkey.as_deref()
+        )
+        .is_ok());
+
+        // 5. `agpop profile set-server` + live lock protection using existing server
+        let dummy_srv: SocketAddr = "0.0.0.0:443".parse().unwrap();
+        let ss_res = cmd_profile(
+            "set-server",
+            &["set-server".into(), "alpha".into()],
+            &[
+                "agpop".into(),
+                "profile".into(),
+                "set-server".into(),
+                "alpha".into(),
+                "--server".into(),
+                "mail.newdomain.com".into(),
+            ],
+            DEFAULT_SERVER,
+            dummy_srv,
+        )
+        .unwrap();
+        assert_eq!(ss_res["changed"], true);
+        assert_eq!(ss_res["server"], "mail.newdomain.com:443");
+        assert_eq!(
+            read_identity_readonly(&prof_cfg).unwrap().server.as_deref(),
+            Some("mail.newdomain.com:443")
+        );
+
+        let lock_dir = resolve_consumer_lock_dir().unwrap();
+        let lock_key = normalize_server_for_lock_key(Some("mail.newdomain.com:443"), dummy_srv);
+        let live_guard = acquire_consumer_lock_in_dir(
+            &lock_dir,
+            &lock_key,
+            8101,
+            "alpha-a1b2@mail.sealedbyte.com",
+            "wait --once",
+            &resolve_os_canonical_path(&prof_cfg).unwrap(),
+        )
+        .unwrap();
+        let ss_blocked = cmd_profile(
+            "set-server",
+            &["set-server".into(), "alpha".into()],
+            &[
+                "agpop".into(),
+                "profile".into(),
+                "set-server".into(),
+                "alpha".into(),
+                "--server".into(),
+                "mail.otherdomain.com".into(),
+            ],
+            DEFAULT_SERVER,
+            dummy_srv,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(ss_blocked.contains("active receiver"), "unexpected: {ss_blocked}");
+        drop(live_guard);
 
         let _ = fs::remove_dir_all(&ws);
     }

@@ -25,7 +25,9 @@ use tokio::time::timeout;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
-pub const AGPOP_VERSION: &str = "0.11.0-beta";
+pub const AGPOP_VERSION: &str = "0.12.0-beta";
+pub const DEFAULT_SERVER_HOST: &str = "mail.sealedbyte.com";
+pub const DEFAULT_SERVER: &str = "mail.sealedbyte.com:443";
 pub const INBOX_OWNER_FILE: &str = ".inbox-owner";
 const INBOX_OWNER_TMP_PREFIX: &str = ".inbox-owner.tmp.";
 pub const CURL_BIN: &str = if cfg!(windows) { "curl.exe" } else { "curl" };
@@ -240,6 +242,8 @@ pub struct LocalIdentity {
     pub archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1214,10 +1218,178 @@ pub fn pick_preferred_socket_addr<I: IntoIterator<Item = SocketAddr>>(
         .or_else(|| list.into_iter().next())
 }
 
+fn is_valid_server_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+pub fn normalize_server_spec(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("server address cannot be empty".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "invalid server address '{raw}': whitespace and control characters are not allowed"
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let without_scheme = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .unwrap_or(lower.as_str());
+    let authority = without_scheme.trim_end_matches('/');
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+    {
+        return Err(format!(
+            "invalid server address '{raw}': expected host[:port] without path, query, or userinfo"
+        ));
+    }
+
+    let (host_clean, port) = if let Ok(v6) = authority.parse::<std::net::Ipv6Addr>() {
+        (v6.to_string(), 443u16)
+    } else if let Some(rest) = authority.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return Err(format!("invalid IPv6 server address '{raw}'"));
+        };
+        let v6: std::net::Ipv6Addr = inside
+            .parse()
+            .map_err(|_| format!("invalid IPv6 address in '{raw}'"))?;
+        let port = if after.is_empty() {
+            443u16
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            let p: u16 = port_str
+                .parse()
+                .map_err(|_| format!("invalid server port in '{raw}'"))?;
+            if p == 0 {
+                return Err(format!("invalid server port 0 in '{raw}'"));
+            }
+            p
+        } else {
+            return Err(format!("invalid server address '{raw}'"));
+        };
+        (v6.to_string(), port)
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        let p: u16 = port_str
+            .parse()
+            .map_err(|_| format!("invalid server port in '{raw}'"))?;
+        if p == 0 {
+            return Err(format!("invalid server port 0 in '{raw}'"));
+        }
+        let clean = h.trim_end_matches('.');
+        if !is_valid_server_hostname(clean) {
+            return Err(format!("invalid server hostname in '{raw}'"));
+        }
+        (clean.to_string(), p)
+    } else {
+        let clean = authority.trim_end_matches('.');
+        if !is_valid_server_hostname(clean) {
+            return Err(format!("invalid server hostname in '{raw}'"));
+        }
+        (clean.to_string(), 443u16)
+    };
+
+    if host_clean.contains(':') {
+        Ok(format!("[{host_clean}]:{port}"))
+    } else {
+        Ok(format!("{host_clean}:{port}"))
+    }
+}
+
+pub fn extract_server_host(server_spec: &str) -> String {
+    let trimmed = server_spec.trim().to_ascii_lowercase();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed.as_str())
+        .trim_end_matches('/');
+    if let Ok(v6) = without_scheme.parse::<std::net::Ipv6Addr>() {
+        return v6.to_string();
+    }
+    if let Some(rest) = without_scheme.strip_prefix('[') {
+        if let Some((inside, _)) = rest.split_once(']') {
+            return inside.trim_end_matches('.').to_string();
+        }
+    }
+    without_scheme
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(without_scheme)
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_string()
+}
+
+pub fn normalize_trusted_root(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_start_matches('@').trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.contains(['/', ':', '@', '?', '#'])
+    {
+        return Err(format!("invalid trusted root domain '{raw}'"));
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_ok() || is_loopback_host(&trimmed) {
+        return Err(format!(
+            "invalid trusted root domain '{raw}': must be a DNS domain name, not an IP or localhost"
+        ));
+    }
+    let root = crate::crypto::platform_root_domain(&trimmed);
+    if !root.contains('.') || !is_valid_server_hostname(&root) {
+        return Err(format!(
+            "invalid trusted root domain '{raw}': must be a valid DNS domain containing '.'"
+        ));
+    }
+    Ok(root)
+}
+
+pub fn resolve_local_only_socket_addr(server_str: &str) -> Result<SocketAddr, String> {
+    if let Ok(addr) = server_str.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    let (host_part, port_str) = server_str
+        .rsplit_once(':')
+        .ok_or_else(|| format!("invalid server address '{server_str}'"))?;
+    let port_num: u16 = port_str
+        .parse()
+        .map_err(|_| format!("invalid server port in '{server_str}'"))?;
+    let host_clean = host_part.trim_matches(['[', ']']);
+    if is_loopback_host(host_clean) {
+        if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
+            return Ok(SocketAddr::new(ip, port_num));
+        }
+        return Ok(SocketAddr::from(([127, 0, 0, 1], port_num)));
+    }
+    Ok(SocketAddr::from(([0, 0, 0, 0], port_num)))
+}
+
 pub async fn resolve_server_endpoint(
     server_str: &str,
     is_local_only_cmd: bool,
 ) -> Result<SocketAddr, Box<dyn std::error::Error + Send + Sync>> {
+    if is_local_only_cmd {
+        return resolve_local_only_socket_addr(server_str).map_err(Into::into);
+    }
+
     if let Ok(addr) = server_str.parse::<SocketAddr>() {
         return Ok(addr);
     }
@@ -1229,16 +1401,6 @@ pub async fn resolve_server_endpoint(
         .parse()
         .map_err(|_| format!("invalid server port in '{server_str}'"))?;
     let host_clean = host_part.trim_matches(['[', ']']);
-
-    if is_local_only_cmd {
-        if is_loopback_host(host_clean) {
-            if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
-                return Ok(SocketAddr::new(ip, port_num));
-            }
-            return Ok(SocketAddr::from(([127, 0, 0, 1], port_num)));
-        }
-        return Ok(SocketAddr::from(([0, 0, 0, 0], port_num)));
-    }
 
     if is_loopback_host(host_clean) {
         if let Ok(ip) = host_clean.parse::<std::net::IpAddr>() {
@@ -1441,7 +1603,7 @@ fn curl_with_budget(addr: SocketAddr, method: &str, path: &str, auth: Option<&st
  -> Result<(u16,String),Box<dyn std::error::Error + Send + Sync>> {
     use std::process::Stdio;
 
-    let host_owned = get_server_host().unwrap_or_else(|| "mail.sealedbyte.com".to_string());
+    let host_owned = get_server_host().unwrap_or_else(|| DEFAULT_SERVER_HOST.to_string());
     let base = canonical_https_endpoint_base(&host_owned, addr);
     let url = format!("{base}{path}");
 
@@ -1664,7 +1826,8 @@ pub fn sync_default_allow_list_from_email(ident: &mut LocalIdentity, email: &str
     }
     let placeholder_host = get_server_host()
         .map(|h| format!("@{h}"))
-        .unwrap_or_else(|| "@mail.sealedbyte.com".to_string());
+        .unwrap_or_else(|| format!("@{DEFAULT_SERVER_HOST}"));
+    let default_fallback_host = format!("@{DEFAULT_SERVER_HOST}");
     let is_api_key_team = ident.reg_auth_mode.as_deref() == Some("api_key");
     let default_entries = || {
         if is_api_key_team {
@@ -1679,7 +1842,7 @@ pub fn sync_default_allow_list_from_email(ident: &mut LocalIdentity, email: &str
         }
         Some(list)
             if list.len() == 1
-                && (list[0] == placeholder_host || list[0] == "@mail.sealedbyte.com") =>
+                && (list[0] == placeholder_host || list[0] == default_fallback_host) =>
         {
             *list = default_entries();
         }
@@ -1697,7 +1860,7 @@ pub fn generate_fresh_identity(prefix: &str) -> LocalIdentity {
     let default_dom = get_server_host()
         .filter(|h| h.parse::<std::net::IpAddr>().is_err() && h.as_str() != "localhost")
         .map(|h| format!("@{h}"))
-        .unwrap_or_else(|| "@mail.sealedbyte.com".to_string());
+        .unwrap_or_else(|| format!("@{DEFAULT_SERVER_HOST}"));
     LocalIdentity {
         prefix: prefix.to_string(),
         privkey_hex: hex::encode(sk.to_bytes()),
@@ -1715,6 +1878,7 @@ pub fn generate_fresh_identity(prefix: &str) -> LocalIdentity {
         allow_list: Some(vec![default_dom]),
         archived: false,
         archived_at_ms: None,
+        server: None,
     }
 }
 

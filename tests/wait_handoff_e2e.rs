@@ -959,6 +959,7 @@ fn clear_agpop_env(cmd: &mut Command) {
         "AGPOP_IDENTITY",
         "AGPOP_INBOX_DIR",
         "AGPOP_SERVER",
+        "AGPOP_TRUSTED_ROOTS",
         "AGPOP_WEBHOOK_URL",
         "AGPOP_WEBHOOK_TOKEN",
         "AGPOP_ON_MAIL",
@@ -3333,6 +3334,171 @@ async fn test_v011_explicit_identity_profiles_exec_daemon_and_archived_lifecycle
         !fresh_home.join("locks").exists(),
         "link/unarchive/unlink must not touch or create locks/"
     );
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_v012_configurable_server_global_config_per_identity_lock_and_trusted_roots() {
+    let ws = unique_test_dir("v012_server_config_e2e");
+    let agpop_home = ws.join("agpop_home");
+    let cfg_alpha = agpop_home.join("profiles/alpha/identity.json");
+    let cfg_beta = agpop_home.join("profiles/beta/identity.json");
+    let (_email_a, _pk_a) = setup_identity_at(&cfg_alpha, 7401, "alpha");
+    let (_email_b, _pk_b) = setup_identity_at(&cfg_beta, 7402, "beta");
+
+    let relay_a = MockRelay::start(7401).await;
+    let relay_b = MockRelay::start(7402).await;
+    let relay_c = MockRelay::start(7403).await;
+    let bin = env!("CARGO_BIN_EXE_agpop");
+    let srv_a = relay_a.addr.to_string();
+    let srv_b = relay_b.addr.to_string();
+    let srv_c = relay_c.addr.to_string();
+
+    // 1. Configure `<AGPOP_HOME>/config.json` via `agpop config` CLI
+    let ah = agpop_home.clone();
+    let sc = srv_c.clone();
+    let cfg_set_out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.env("AGPOP_HOME", &ah)
+            .args(["config", "set-server", &sc])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(cfg_set_out.status.success(), "{}", String::from_utf8_lossy(&cfg_set_out.stderr));
+
+    let ah = agpop_home.clone();
+    let cfg_show = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.env("AGPOP_HOME", &ah).args(["config", "show"]).output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(cfg_show.status.success());
+    let show_json: serde_json::Value = serde_json::from_slice(&cfg_show.stdout).unwrap();
+    assert_eq!(show_json["default_server"], srv_c);
+    assert_eq!(show_json["effective_default_server_source"], "config_json");
+
+    // 2. Pin `alpha` -> `relay_a` and `beta` -> `relay_b` using `agpop profile set-server`
+    for (name, ep) in [("alpha", &srv_a), ("beta", &srv_b)] {
+        let ah = agpop_home.clone();
+        let nm = name.to_string();
+        let ep_s = ep.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.env("AGPOP_HOME", &ah)
+                .args(["profile", "set-server", &nm, "--server", &ep_s])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(out.status.success(), "set-server {name} failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    // 3. Running `pop` WITHOUT `--server` routes `alpha` -> `relay_a` and `beta` -> `relay_b`
+    //    even though global `default_server` is `relay_c`!
+    for name in ["alpha", "beta"] {
+        let ah = agpop_home.clone();
+        let nm = name.to_string();
+        let out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.env("AGPOP_HOME", &ah)
+                .args(["--as", &nm, "pop"])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(out.status.success(), "pop {name} failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "[]");
+    }
+    assert_eq!(relay_a.udp_probes.load(Ordering::SeqCst), 1);
+    assert_eq!(relay_b.udp_probes.load(Ordering::SeqCst), 1);
+    assert_eq!(relay_c.udp_probes.load(Ordering::SeqCst), 0);
+
+    // 4. Live multi-server `profile list` & `profile archive`: spawn `wait` for both `alpha` (`relay_a`)
+    //    and `beta` (`relay_b`) without passing `--server` to either `wait` or `profile list`/`archive`.
+    let mut cmd_a = Command::new(bin);
+    clear_agpop_env(&mut cmd_a);
+    let mut wait_a = cmd_a
+        .env("AGPOP_HOME", &agpop_home)
+        .args(["--as", "alpha", "wait", "--timeout", "30"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut cmd_b = Command::new(bin);
+    clear_agpop_env(&mut cmd_b);
+    let mut wait_b = cmd_b
+        .env("AGPOP_HOME", &agpop_home)
+        .args(["--as", "beta", "wait", "--timeout", "30"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut both_watching = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(st) = wait_a.try_wait().unwrap() {
+            panic!("wait_a exited unexpectedly: {st}");
+        }
+        if let Some(st) = wait_b.try_wait().unwrap() {
+            panic!("wait_b exited unexpectedly: {st}");
+        }
+        let ah = agpop_home.clone();
+        let list_out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(bin);
+            clear_agpop_env(&mut cmd);
+            cmd.env("AGPOP_HOME", &ah).args(["profile", "list"]).output().unwrap()
+        })
+        .await
+        .unwrap();
+        if list_out.status.success() {
+            let j: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+            let arr = j["profiles"].as_array().unwrap();
+            let a_ok = arr
+                .iter()
+                .find(|r| r["name"] == "alpha")
+                .is_some_and(|r| r["status"] == "watching" && r["server"] == srv_a);
+            let b_ok = arr
+                .iter()
+                .find(|r| r["name"] == "beta")
+                .is_some_and(|r| r["status"] == "watching" && r["server"] == srv_b);
+            if a_ok && b_ok {
+                both_watching = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(both_watching, "single `agpop profile list` must detect both watchers across different servers");
+
+    // `agpop profile archive alpha` (without `--server`) refuses using alpha's pinned `relay_a` lock key
+    let ah = agpop_home.clone();
+    let arch_blocked = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.env("AGPOP_HOME", &ah).args(["profile", "archive", "alpha"]).output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!arch_blocked.status.success());
+    assert!(String::from_utf8_lossy(&arch_blocked.stderr).contains("active receiver"));
+
+    let _ = wait_a.kill();
+    let _ = wait_a.wait();
+    let _ = wait_b.kill();
+    let _ = wait_b.wait();
 
     let _ = fs::remove_dir_all(&ws);
 }
