@@ -959,6 +959,7 @@ fn clear_agpop_env(cmd: &mut Command) {
         "AGPOP_IDENTITY",
         "AGPOP_INBOX_DIR",
         "AGPOP_SERVER",
+        "AGPOP_HOST_LABEL",
         "AGPOP_TRUSTED_ROOTS",
         "AGPOP_WEBHOOK_URL",
         "AGPOP_WEBHOOK_TOKEN",
@@ -3577,6 +3578,336 @@ async fn test_v012_configurable_server_global_config_per_identity_lock_and_trust
     .await
     .unwrap();
     assert!(d_stop.status.success(), "{}", String::from_utf8_lossy(&d_stop.stderr));
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+async fn start_team_card_mock_server() -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<(u64, serde_json::Value)>>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u64, serde_json::Value)>::new()));
+    let recorded_bg = recorded.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let rec = recorded_bg.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let Some(end) = header_end else {
+                    return;
+                };
+                let head = String::from_utf8_lossy(&raw[..end]);
+                let first_line = head.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let body_bytes = &raw[end..std::cmp::min(raw.len(), end + content_len)];
+                let id_opt = path
+                    .strip_prefix("/v1/team/")
+                    .and_then(|s| s.parse::<u64>().ok());
+
+                let (status_line, resp_body) = match (method, id_opt) {
+                    ("PUT", Some(8803)) => (
+                        "403 Forbidden",
+                        serde_json::json!({"error": "mailbox is not in a team"}).to_string(),
+                    ),
+                    ("PUT", Some(id)) => {
+                        let parsed: serde_json::Value =
+                            serde_json::from_slice(body_bytes).unwrap_or(serde_json::Value::Null);
+                        rec.lock().unwrap().push((id, parsed));
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "team_name": "test-team",
+                                "self_id": id,
+                                "self_email": format!("bot-{id}@mail.sealedbyte.com"),
+                                "member_count": 0,
+                                "members": [],
+                            })
+                            .to_string(),
+                        )
+                    }
+                    _ => ("404 Not Found", r#"{"error":"not found"}"#.to_string()),
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (addr, recorded)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_v0121_global_host_label_config_shared_fallback_and_sync() {
+    let ws = unique_test_dir("v0121_host_label_sync");
+    let shared_user_home = ws.join("shared_user_home");
+    let primary_agpop_home = shared_user_home.join(".agpop");
+    let sandbox_agpop_home = ws.join("sandbox_agpop_home");
+    fs::create_dir_all(&primary_agpop_home).unwrap();
+    fs::create_dir_all(&sandbox_agpop_home).unwrap();
+
+    let (mock_addr, recorded) = start_team_card_mock_server().await;
+    let mock_srv = mock_addr.to_string();
+    let bin = env!("CARGO_BIN_EXE_agpop");
+
+    // 1. Invalid label fails before writing config.json
+    let ah = primary_agpop_home.clone();
+    let su = shared_user_home.clone();
+    let bad_out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.env("HOME", &su)
+            .env("USERPROFILE", &su)
+            .env("AGPOP_HOME", &ah)
+            .args(["config", "set-host-label", "主机 A"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!bad_out.status.success());
+    assert!(!primary_agpop_home.join("config.json").exists());
+
+    // 2. Build 5 profiles in primary AGPOP_HOME before configuring host-label:
+    //    - p_managed (8801): eligible managed profile
+    //    - p_linked (8802): eligible linked profile in external workspace
+    //    - p_non_team (8803): mock returns 403 not_in_team -> skipped
+    //    - p_pinned (8804): has sibling `host_label` file -> skipped cleanly (zero HTTP)
+    //    - p_archived (8805): archived=true -> skipped cleanly (zero HTTP)
+    let make_ident = |id: u64, prefix: &str, archived: bool| {
+        let mut ident = generate_fresh_identity(prefix);
+        ident.id = Some(id);
+        ident.email = Some(format!("{prefix}-{id}@mail.sealedbyte.com"));
+        ident.token = Some(format!("tok_{id}"));
+        ident.server = Some(mock_srv.clone());
+        ident.archived = archived;
+        ident
+    };
+
+    save_identity(
+        &primary_agpop_home.join("profiles/p_managed/identity.json"),
+        &make_ident(8801, "mgr", false),
+    )
+    .unwrap();
+    let linked_cfg = ws.join("ext_linked/.agpop/identity.json");
+    save_identity(&linked_cfg, &make_ident(8802, "lnk", false)).unwrap();
+    let ah = primary_agpop_home.clone();
+    let su = shared_user_home.clone();
+    let lcfg = linked_cfg.clone();
+    let link_out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.env("HOME", &su)
+            .env("USERPROFILE", &su)
+            .env("AGPOP_HOME", &ah)
+            .args([
+                "profile",
+                "link",
+                "p_linked",
+                "--config",
+                lcfg.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(link_out.status.success(), "{}", String::from_utf8_lossy(&link_out.stderr));
+
+    save_identity(
+        &primary_agpop_home.join("profiles/p_non_team/identity.json"),
+        &make_ident(8803, "solo", false),
+    )
+    .unwrap();
+    let pinned_cfg = primary_agpop_home.join("profiles/p_pinned/identity.json");
+    save_identity(&pinned_cfg, &make_ident(8804, "pin", false)).unwrap();
+    fs::write(pinned_cfg.parent().unwrap().join("host_label"), "pinned-box\n").unwrap();
+
+    save_identity(
+        &primary_agpop_home.join("profiles/p_archived/identity.json"),
+        &make_ident(8805, "arch", true),
+    )
+    .unwrap();
+
+    // 3. `agpop config set-host-label mac-studio --sync` writes config.json & syncs eligible profiles
+    let ah = primary_agpop_home.clone();
+    let su = shared_user_home.clone();
+    let set_sync_out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.env("HOME", &su)
+            .env("USERPROFILE", &su)
+            .env("AGPOP_HOME", &ah)
+            .args(["config", "set-host-label", "mac-studio", "--sync"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        set_sync_out.status.success(),
+        "set-host-label --sync failed: {}",
+        String::from_utf8_lossy(&set_sync_out.stderr)
+    );
+    let set_json: serde_json::Value = serde_json::from_slice(&set_sync_out.stdout).unwrap();
+    assert_eq!(set_json["default_host_label"], "mac-studio");
+    assert_eq!(set_json["effective_host_label"], "mac-studio");
+    assert_eq!(set_json["effective_host_label_source"], "config_json");
+    assert_eq!(set_json["sync"]["target_host_tag"], "mac-studio");
+    assert_eq!(set_json["sync"]["total"], 5);
+    assert_eq!(set_json["sync"]["synced"], 2);
+    assert_eq!(set_json["sync"]["skipped"], 3);
+    assert_eq!(set_json["sync"]["failed"], 0);
+
+    let profs = set_json["sync"]["profiles"].as_array().unwrap();
+    let status_for = |name: &str| {
+        profs
+            .iter()
+            .find(|p| p["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing sync entry for {name}"))
+    };
+    assert_eq!(status_for("p_managed")["status"], "synced");
+    assert_eq!(status_for("p_linked")["status"], "synced");
+    assert_eq!(status_for("p_pinned")["reason"], "per_mailbox_host_label_override");
+    assert_eq!(status_for("p_archived")["reason"], "archived");
+    assert_eq!(status_for("p_non_team")["reason"], "not_in_team");
+
+    {
+        let mut calls = recorded.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let mut ids: Vec<u64> = calls.iter().map(|(id, _)| *id).collect();
+        ids.sort();
+        assert_eq!(ids, vec![8801, 8802]);
+        for (_, body) in calls.iter() {
+            assert_eq!(body, &serde_json::json!({"host_tag": "mac-studio"}));
+        }
+        calls.clear();
+    }
+
+    // 4. Custom `AGPOP_HOME` sandbox inherits `mac-studio` via read-only shared `~/.agpop/config.json` fallback
+    let sbx_cfg = ws.join("sandbox_ws/.agpop/identity.json");
+    save_identity(&sbx_cfg, &make_ident(8806, "sbx", false)).unwrap();
+
+    let sbx_home = sandbox_agpop_home.clone();
+    let su = shared_user_home.clone();
+    let sbx_show = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.env("HOME", &su)
+            .env("USERPROFILE", &su)
+            .env("AGPOP_HOME", &sbx_home)
+            .args(["config", "show"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(sbx_show.status.success());
+    let sbx_show_json: serde_json::Value = serde_json::from_slice(&sbx_show.stdout).unwrap();
+    assert_eq!(sbx_show_json["default_host_label"], serde_json::Value::Null);
+    assert_eq!(sbx_show_json["effective_host_label"], "mac-studio");
+    assert_eq!(
+        sbx_show_json["effective_host_label_source"],
+        "shared_config_json"
+    );
+
+    let sbx_home = sandbox_agpop_home.clone();
+    let su = shared_user_home.clone();
+    let sc = sbx_cfg.clone();
+    let sbx_team = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.env("HOME", &su)
+            .env("USERPROFILE", &su)
+            .env("AGPOP_HOME", &sbx_home)
+            .args(["team", "--config", sc.to_str().unwrap(), "--refresh-env"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(sbx_team.status.success(), "{}", String::from_utf8_lossy(&sbx_team.stderr));
+    {
+        let mut calls = recorded.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, 8806);
+        assert_eq!(calls[0].1["host_tag"], "mac-studio");
+        calls.clear();
+    }
+
+    // 5. `unset-host-label --sync` clears `default_host_label` and restores deterministic `h-...` host_tag
+    let ah = primary_agpop_home.clone();
+    let su = shared_user_home.clone();
+    let unset_sync_out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(bin);
+        clear_agpop_env(&mut cmd);
+        cmd.env("HOME", &su)
+            .env("USERPROFILE", &su)
+            .env("AGPOP_HOME", &ah)
+            .args(["config", "unset-host-label", "--sync"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        unset_sync_out.status.success(),
+        "unset-host-label --sync failed: {}",
+        String::from_utf8_lossy(&unset_sync_out.stderr)
+    );
+    let unset_json: serde_json::Value = serde_json::from_slice(&unset_sync_out.stdout).unwrap();
+    assert_eq!(unset_json["default_host_label"], serde_json::Value::Null);
+    assert_eq!(
+        unset_json["effective_host_label_source"],
+        "machine_id_or_fallback"
+    );
+    let fallback_tag = unset_json["effective_host_label"].as_str().unwrap().to_string();
+    assert!(fallback_tag.starts_with("h-"), "expected h-xxxxxx fallback, got {fallback_tag}");
+    assert_eq!(unset_json["sync"]["synced"], 2);
+    assert_eq!(unset_json["sync"]["skipped"], 3);
+
+    {
+        let calls = recorded.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for (_, body) in calls.iter() {
+            assert_eq!(body, &serde_json::json!({"host_tag": fallback_tag}));
+        }
+    }
 
     let _ = fs::remove_dir_all(&ws);
 }
