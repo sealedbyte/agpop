@@ -214,8 +214,14 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         "config" => {
             let act = positionals.first().map(String::as_str).unwrap_or("show");
-            let out = cmd_config(act, &positionals, &args)?;
+            let (out, sync_failed) = cmd_config_async(act, &positionals, &args).await?;
             emit_stdout_line(&serde_json::to_string_pretty(&out)?)?;
+            if sync_failed > 0 {
+                return Err(format!(
+                    "host-label saved, but {sync_failed} profile(s) failed to sync"
+                )
+                .into());
+            }
         }
         "profile" => {
             let act = positionals.first().map(String::as_str).unwrap_or("list");
@@ -241,7 +247,7 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 resolve_init_credentials_with_stdin(&args, &mut std::io::stdin())?;
             let saved_host_label = load_persisted_host_label(&config_path);
             let env_host_label = read_env_host_label();
-            let card = build_cli_team_card_patch_with_host_defaults(
+            let card = build_cli_team_card_patch_with_host_defaults_and_config(
                 role.as_deref(),
                 api_key.is_some(),
                 no_env,
@@ -252,6 +258,7 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 false,
                 env_host_label.as_deref(),
                 saved_host_label.as_deref(),
+                ctx.default_host_label.as_deref(),
             )?;
             let res = cmd_init_with_card_with_server(
                 server_addr,
@@ -481,7 +488,7 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let team_only = args.iter().any(|a| a == "--team-only");
                 let saved_host_label = load_persisted_host_label(&config_path);
                 let env_host_label = read_env_host_label();
-                let card = build_cli_team_card_patch_with_host_defaults(
+                let card = build_cli_team_card_patch_with_host_defaults_and_config(
                     role_flag.as_deref(),
                     true,
                     no_env,
@@ -492,6 +499,7 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     clear_attrs,
                     env_host_label.as_deref(),
                     saved_host_label.as_deref(),
+                    ctx.default_host_label.as_deref(),
                 )?;
                 let res = cmd_team_join_with_card(
                     server_addr,
@@ -521,7 +529,7 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 };
                 let saved_host_label = load_persisted_host_label(&config_path);
                 let env_host_label = read_env_host_label();
-                let card = build_cli_team_card_patch_with_host_defaults(
+                let card = build_cli_team_card_patch_with_host_defaults_and_config(
                     set_role.as_deref(),
                     refresh_env,
                     no_env,
@@ -532,6 +540,7 @@ async fn run_cli() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     clear_attrs,
                     env_host_label.as_deref(),
                     saved_host_label.as_deref(),
+                    ctx.default_host_label.as_deref(),
                 )?;
                 cmd_team_with_patch(
                     server_addr,
@@ -580,7 +589,7 @@ fn print_usage() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "agpop v{AGPOP_VERSION} — Command-Line Email Client for AI Agents\n\
          Usage:\n  \
            agpop auth [login [--api-key-file <path> | --api-key-stdin] | status | logout]\n  \
-           agpop config [show | set-server <host[:port]> | unset-server | add-trusted-root <domain> | rm-trusted-root <domain> | clear-trusted-roots]\n  \
+           agpop config [show | set-server <host[:port]> | unset-server | set-host-label <label> [--sync] | unset-host-label [--sync] | add-trusted-root <domain> | rm-trusted-root <domain> | clear-trusted-roots]\n  \
            agpop profile list [--server <host:port>]\n  \
            agpop profile link <name> --config <path> [--force]\n  \
            agpop profile unlink <name>\n  \
@@ -1245,6 +1254,7 @@ fn build_cli_team_card_patch(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_cli_team_card_patch_with_host_defaults(
     role: Option<&str>,
@@ -1257,6 +1267,35 @@ fn build_cli_team_card_patch_with_host_defaults(
     clear_attrs: bool,
     env_host_label: Option<&str>,
     persisted_host_label: Option<&str>,
+) -> Result<TeamCardPatch, String> {
+    build_cli_team_card_patch_with_host_defaults_and_config(
+        role,
+        include_auto_env,
+        no_env,
+        clear_env,
+        host_label,
+        set_kv,
+        unset_keys,
+        clear_attrs,
+        env_host_label,
+        persisted_host_label,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cli_team_card_patch_with_host_defaults_and_config(
+    role: Option<&str>,
+    include_auto_env: bool,
+    no_env: bool,
+    clear_env: bool,
+    host_label: Option<&str>,
+    set_kv: &[String],
+    unset_keys: &[String],
+    clear_attrs: bool,
+    env_host_label: Option<&str>,
+    persisted_host_label: Option<&str>,
+    config_host_label: Option<&str>,
 ) -> Result<TeamCardPatch, String> {
     if no_env && clear_env {
         return Err("cannot combine --no-env with --clear-env".to_string());
@@ -1281,6 +1320,9 @@ fn build_cli_team_card_patch_with_host_defaults(
     let clean_persisted_host = persisted_host_label
         .and_then(|raw| validate_client_env_tag("host-label", raw).ok())
         .filter(|s| !s.is_empty());
+    let clean_config_host = config_host_label
+        .and_then(|raw| validate_client_env_tag("default_host_label", raw).ok())
+        .filter(|s| !s.is_empty());
 
     let (os_arch, runtime, host_tag) = if clear_env {
         (
@@ -1296,6 +1338,7 @@ fn build_cli_team_card_patch_with_host_defaults(
                 clean_host_override
                     .or(clean_env_host)
                     .or(clean_persisted_host)
+                    .or(clean_config_host)
                     .unwrap_or_else(compute_local_host_tag),
             ),
         )
@@ -1456,28 +1499,83 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
             Ok(pos)
         }
         "config" => {
-            let pos = check_allowed_flags(args, 2, &["--server"], &[], 2)?;
+            let pos = check_allowed_flags(args, 2, &["--server", "--host-label"], &["--sync"], 2)?;
             let act = pos.first().map(String::as_str).unwrap_or("show");
+            let has_server = flag_val(args, "--server").is_some();
+            let has_host_label = flag_val(args, "--host-label").is_some();
+            let has_sync = args.iter().any(|a| a == "--sync");
             match act {
                 "show" | "unset-server" | "clear-trusted-roots" => {
                     if pos.len() > 1 {
                         return Err(format!("unexpected positional argument '{}'", pos[1]));
                     }
-                    if flag_val(args, "--server").is_some() {
+                    if has_server {
                         return Err(format!("`agpop config {act}` does not accept `--server`"));
+                    }
+                    if has_host_label {
+                        return Err(format!(
+                            "`agpop config {act}` does not accept `--host-label`"
+                        ));
+                    }
+                    if has_sync {
+                        return Err(format!("`agpop config {act}` does not accept `--sync`"));
                     }
                 }
                 "set-server" => {
                     let has_pos = pos.len() == 2;
-                    let has_flag = flag_val(args, "--server").is_some();
-                    if !has_pos && !has_flag {
+                    if !has_pos && !has_server {
                         return Err(
                             "usage: `agpop config set-server <host[:port]>`".to_string(),
                         );
                     }
-                    if has_pos && has_flag {
+                    if has_pos && has_server {
                         return Err(
                             "pass either positional `<host[:port]>` or `--server <host[:port]>` to `agpop config set-server`, not both"
+                                .to_string(),
+                        );
+                    }
+                    if has_host_label {
+                        return Err(
+                            "`agpop config set-server` does not accept `--host-label`".to_string()
+                        );
+                    }
+                    if has_sync {
+                        return Err("`agpop config set-server` does not accept `--sync`".to_string());
+                    }
+                }
+                "set-host-label" => {
+                    let has_pos = pos.len() == 2;
+                    if !has_pos && !has_host_label {
+                        return Err(
+                            "usage: `agpop config set-host-label <label> [--sync]`".to_string(),
+                        );
+                    }
+                    if has_pos && has_host_label {
+                        return Err(
+                            "pass either positional `<label>` or `--host-label <label>` to `agpop config set-host-label`, not both"
+                                .to_string(),
+                        );
+                    }
+                    if has_server && !has_sync {
+                        return Err(
+                            "`--server` is only valid on `agpop config set-host-label` together with `--sync`"
+                                .to_string(),
+                        );
+                    }
+                }
+                "unset-host-label" => {
+                    if pos.len() > 1 {
+                        return Err(format!("unexpected positional argument '{}'", pos[1]));
+                    }
+                    if has_host_label {
+                        return Err(
+                            "`agpop config unset-host-label` does not accept `--host-label`"
+                                .to_string(),
+                        );
+                    }
+                    if has_server && !has_sync {
+                        return Err(
+                            "`--server` is only valid on `agpop config unset-host-label` together with `--sync`"
                                 .to_string(),
                         );
                     }
@@ -1486,13 +1584,21 @@ fn validate_subcommand_args(subcmd: &str, args: &[String]) -> Result<Vec<String>
                     if pos.len() != 2 {
                         return Err(format!("usage: `agpop config {act} <domain>`"));
                     }
-                    if flag_val(args, "--server").is_some() {
+                    if has_server {
                         return Err(format!("`agpop config {act}` does not accept `--server`"));
+                    }
+                    if has_host_label {
+                        return Err(format!(
+                            "`agpop config {act}` does not accept `--host-label`"
+                        ));
+                    }
+                    if has_sync {
+                        return Err(format!("`agpop config {act}` does not accept `--sync`"));
                     }
                 }
                 _ => {
                     return Err(format!(
-                        "unknown config action '{act}' (expected show, set-server, unset-server, add-trusted-root, rm-trusted-root, or clear-trusted-roots)"
+                        "unknown config action '{act}' (expected show, set-server, unset-server, set-host-label, unset-host-label, add-trusted-root, rm-trusted-root, or clear-trusted-roots)"
                     ));
                 }
             }
@@ -1999,6 +2105,7 @@ struct CliExecutionContext {
     server_str: String,
     server_addr: SocketAddr,
     finite_wait: Option<u64>,
+    default_host_label: Option<String>,
     preflight: PreflightContext,
 }
 
@@ -2736,7 +2843,13 @@ where
     let positionals = validate_subcommand_args(subcmd, args)?;
     let preflight = preflight_local_context(subcmd, &positionals, args)?;
 
-    let global_cfg = load_global_client_config_for_runtime()?;
+    let (primary_home, global_cfg) = load_global_client_config_for_runtime_with_home()?;
+    let default_host_label = resolve_default_host_label_with_shared_fallback(
+        global_cfg.default_host_label.as_deref(),
+        primary_home.as_deref(),
+        resolve_shared_user_agpop_dir().as_deref(),
+    )
+    .map(|(lbl, _)| lbl);
     let is_forced_init = subcmd == "init" && args.iter().any(|a| a == "--force");
     let identity_server = if matches!(subcmd, "auth" | "profile" | "config") || is_forced_init {
         None
@@ -2812,6 +2925,7 @@ where
         server_str,
         server_addr,
         finite_wait,
+        default_host_label,
         preflight,
     })
 }
@@ -4032,6 +4146,8 @@ struct GlobalClientConfig {
     schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_host_label: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     trusted_roots: Vec<String>,
 }
@@ -4041,6 +4157,7 @@ impl Default for GlobalClientConfig {
         Self {
             schema_version: 1,
             default_server: None,
+            default_host_label: None,
             trusted_roots: Vec::new(),
         }
     }
@@ -4049,6 +4166,16 @@ impl Default for GlobalClientConfig {
 fn resolve_global_config_path() -> Result<PathBuf, String> {
     let custom = non_empty_env_var("AGPOP_HOME")?;
     Ok(resolve_agpop_home_root_from_override(custom.as_deref())?.join("config.json"))
+}
+
+fn validate_non_empty_config_host_label(field: &str, raw: &str) -> Result<String, String> {
+    let clean = validate_client_env_tag(field, raw)?;
+    if clean.is_empty() {
+        return Err(format!(
+            "invalid {field}: cannot be empty (use `agpop config unset-host-label` to clear)"
+        ));
+    }
+    Ok(clean)
 }
 
 fn parse_and_validate_global_client_config(
@@ -4071,6 +4198,13 @@ fn parse_and_validate_global_client_config(
     cfg.default_server = match cfg.default_server {
         Some(ref s) if !s.trim().is_empty() => Some(normalize_server_spec(s)?),
         _ => None,
+    };
+    cfg.default_host_label = match cfg.default_host_label {
+        Some(ref s) => Some(validate_non_empty_config_host_label(
+            "default_host_label",
+            s,
+        )?),
+        None => None,
     };
     let mut dedup_roots = Vec::new();
     for raw_root in &cfg.trusted_roots {
@@ -4105,15 +4239,21 @@ fn load_global_client_config_strict_from_path(path: &Path) -> Result<GlobalClien
     parse_and_validate_global_client_config(&raw, path)
 }
 
-fn load_global_client_config_for_runtime() -> Result<GlobalClientConfig, String> {
+fn resolve_runtime_agpop_home_dir() -> Result<Option<PathBuf>, String> {
     let custom_home = non_empty_env_var("AGPOP_HOME")?;
-    let home = if let Some(ref custom) = custom_home {
-        resolve_agpop_home_root_from_override(Some(custom.as_str()))?
+    if let Some(ref custom) = custom_home {
+        Ok(Some(resolve_agpop_home_root_from_override(Some(
+            custom.as_str(),
+        ))?))
     } else {
-        match resolve_agpop_home_root_from_override(None) {
-            Ok(h) => h,
-            Err(_) => return Ok(GlobalClientConfig::default()),
-        }
+        Ok(resolve_agpop_home_root_from_override(None).ok())
+    }
+}
+
+fn load_global_client_config_for_runtime_with_home()
+-> Result<(Option<PathBuf>, GlobalClientConfig), String> {
+    let Some(home) = resolve_runtime_agpop_home_dir()? else {
+        return Ok((None, GlobalClientConfig::default()));
     };
     let path = home.join("config.json");
     if let Some(parent) = path.parent() {
@@ -4128,7 +4268,7 @@ fn load_global_client_config_for_runtime() -> Result<GlobalClientConfig, String>
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
             ) =>
         {
-            return Ok(GlobalClientConfig::default());
+            return Ok((Some(home), GlobalClientConfig::default()));
         }
         Err(e) => {
             return Err(format!(
@@ -4137,7 +4277,39 @@ fn load_global_client_config_for_runtime() -> Result<GlobalClientConfig, String>
             ));
         }
     };
-    parse_and_validate_global_client_config(&raw, &path)
+    Ok((
+        Some(home),
+        parse_and_validate_global_client_config(&raw, &path)?,
+    ))
+}
+
+fn load_global_client_config_for_runtime() -> Result<GlobalClientConfig, String> {
+    load_global_client_config_for_runtime_with_home().map(|(_, cfg)| cfg)
+}
+
+fn resolve_default_host_label_with_shared_fallback(
+    primary_label: Option<&str>,
+    primary_home: Option<&Path>,
+    shared_home: Option<&Path>,
+) -> Option<(String, &'static str)> {
+    if let Some(lbl) = primary_label.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some((lbl.to_string(), "config_json"));
+    }
+    let shared = shared_home?;
+    if primary_home.is_some_and(|p| p == shared) {
+        return None;
+    }
+    let cfg_path = shared.join("config.json");
+    if reject_symlink_if_exists(shared, "shared agpop home directory").is_err()
+        || reject_symlink_if_exists(&cfg_path, "shared global config.json").is_err()
+    {
+        return None;
+    }
+    let raw = fs::read_to_string(&cfg_path).ok()?;
+    let parsed = parse_and_validate_global_client_config(&raw, &cfg_path).ok()?;
+    parsed
+        .default_host_label
+        .map(|s| (s, "shared_config_json"))
 }
 
 fn save_global_client_config(path: &Path, cfg: &GlobalClientConfig) -> Result<(), String> {
@@ -4152,11 +4324,11 @@ fn save_global_client_config(path: &Path, cfg: &GlobalClientConfig) -> Result<()
     write_private_file_atomic(path, &bytes).map_err(|e| format!("{e}"))
 }
 
-fn cmd_config(
+fn apply_config_action(
     act: &str,
     positionals: &[String],
     args: &[String],
-) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(PathBuf, GlobalClientConfig, serde_json::Value, String), Box<dyn std::error::Error + Send + Sync>> {
     let cfg_path = resolve_global_config_path()?;
     let mut cfg = load_global_client_config_strict_from_path(&cfg_path)?;
     let mut changed = false;
@@ -4177,6 +4349,24 @@ fn cmd_config(
         "unset-server" => {
             if cfg.default_server.is_some() {
                 cfg.default_server = None;
+                save_global_client_config(&cfg_path, &cfg)?;
+                changed = true;
+            }
+        }
+        "set-host-label" => {
+            let raw = flag_val(args, "--host-label")
+                .or_else(|| positionals.get(1).cloned())
+                .ok_or("usage: `agpop config set-host-label <label> [--sync]`")?;
+            let norm = validate_non_empty_config_host_label("host-label", &raw)?;
+            if cfg.default_host_label.as_deref() != Some(norm.as_str()) {
+                cfg.default_host_label = Some(norm);
+                save_global_client_config(&cfg_path, &cfg)?;
+                changed = true;
+            }
+        }
+        "unset-host-label" => {
+            if cfg.default_host_label.is_some() {
+                cfg.default_host_label = None;
                 save_global_client_config(&cfg_path, &cfg)?;
                 changed = true;
             }
@@ -4213,7 +4403,7 @@ fn cmd_config(
         }
         other => {
             return Err(format!(
-                "unknown config action '{other}' (expected show, set-server, unset-server, add-trusted-root, rm-trusted-root, or clear-trusted-roots)"
+                "unknown config action '{other}' (expected show, set-server, unset-server, set-host-label, unset-host-label, add-trusted-root, rm-trusted-root, or clear-trusted-roots)"
             )
             .into());
         }
@@ -4244,8 +4434,21 @@ fn cmd_config(
             }
         }
     }
+    let env_host_label = read_env_host_label();
+    let (effective_host_label, effective_host_label_source) = if let Some(ref lbl) = env_host_label
+    {
+        (lbl.clone(), "env:AGPOP_HOST_LABEL")
+    } else if let Some((lbl, src)) = resolve_default_host_label_with_shared_fallback(
+        cfg.default_host_label.as_deref(),
+        cfg_path.parent(),
+        resolve_shared_user_agpop_dir().as_deref(),
+    ) {
+        (lbl, src)
+    } else {
+        (compute_local_host_tag(), "machine_id_or_fallback")
+    };
 
-    Ok(serde_json::json!({
+    let out = serde_json::json!({
         "schema_version": cfg.schema_version,
         "action": act,
         "changed": changed,
@@ -4253,10 +4456,288 @@ fn cmd_config(
         "default_server": cfg.default_server,
         "effective_default_server": effective_default_server,
         "effective_default_server_source": effective_source,
+        "default_host_label": cfg.default_host_label,
+        "effective_host_label": effective_host_label,
+        "effective_host_label_source": effective_host_label_source,
         "trusted_roots": cfg.trusted_roots,
         "env_server": env_server,
+        "env_host_label": env_host_label,
         "env_trusted_roots": env_roots,
-    }))
+    });
+    Ok((cfg_path, cfg, out, effective_host_label))
+}
+
+#[cfg(test)]
+fn cmd_config(
+    act: &str,
+    positionals: &[String],
+    args: &[String],
+) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+    apply_config_action(act, positionals, args).map(|(_, _, out, _)| out)
+}
+
+async fn sync_host_label_to_profiles(
+    cfg: &GlobalClientConfig,
+    target_host_tag: &str,
+    cli_server_override: Option<&str>,
+) -> Result<(serde_json::Value, usize), Box<dyn std::error::Error + Send + Sync>> {
+    let profiles_root = resolve_profiles_root_dir()?;
+    if !profiles_root.exists() {
+        return Ok((
+            serde_json::json!({
+                "profiles_dir": profiles_root.to_string_lossy(),
+                "target_host_tag": target_host_tag,
+                "total": 0,
+                "synced": 0,
+                "skipped": 0,
+                "failed": 0,
+                "profiles": [],
+            }),
+            0,
+        ));
+    }
+    reject_symlink_if_exists(&profiles_root, "profiles root")?;
+    let mut names: Vec<String> = Vec::new();
+    for entry in fs::read_dir(&profiles_root)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        names.push(name_str.to_string());
+    }
+    names.sort();
+
+    let env_server = std::env::var("AGPOP_SERVER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut resolved_addrs: std::collections::HashMap<String, SocketAddr> =
+        std::collections::HashMap::new();
+    let prev_server_host = get_server_host();
+
+    let mut synced = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut rows = Vec::with_capacity(names.len());
+    let patch_payload = serde_json::to_string(&TeamCardPatch {
+        host_tag: Some(target_host_tag.to_string()),
+        ..Default::default()
+    })?;
+
+    for name in names {
+        let (canon_cfg, is_linked) = match resolve_profile_config_path_in_root(&profiles_root, &name)
+        {
+            Ok(pair) => pair,
+            Err(err_msg) => {
+                skipped += 1;
+                rows.push(serde_json::json!({
+                    "name": name,
+                    "status": "skipped",
+                    "reason": "corrupted",
+                    "error": err_msg,
+                }));
+                continue;
+            }
+        };
+        let mode = if is_linked { "linked" } else { "managed" };
+        let ident = match read_identity_readonly(&canon_cfg) {
+            Ok(i) => i,
+            Err(err_msg) => {
+                skipped += 1;
+                rows.push(serde_json::json!({
+                    "name": name,
+                    "mode": mode,
+                    "config_path": canon_cfg.to_string_lossy(),
+                    "status": "skipped",
+                    "reason": "corrupted",
+                    "error": err_msg.to_string(),
+                }));
+                continue;
+            }
+        };
+        if ident.archived {
+            skipped += 1;
+            rows.push(serde_json::json!({
+                "name": name,
+                "mode": mode,
+                "email": ident.email,
+                "status": "skipped",
+                "reason": "archived",
+            }));
+            continue;
+        }
+        let (Some(id), Some(token)) = (ident.id, ident.token.as_ref()) else {
+            skipped += 1;
+            rows.push(serde_json::json!({
+                "name": name,
+                "mode": mode,
+                "email": ident.email,
+                "status": "skipped",
+                "reason": "pending_unclaimed",
+            }));
+            continue;
+        };
+        if let Some(local_override) = load_persisted_host_label(&canon_cfg) {
+            skipped += 1;
+            rows.push(serde_json::json!({
+                "name": name,
+                "mode": mode,
+                "email": ident.email,
+                "status": "skipped",
+                "reason": "per_mailbox_host_label_override",
+                "host_tag": local_override,
+            }));
+            continue;
+        }
+
+        let raw_srv = cli_server_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| env_server.clone())
+            .or_else(|| {
+                ident
+                    .server
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| cfg.default_server.clone())
+            .unwrap_or_else(|| DEFAULT_SERVER.to_string());
+
+        let prof_srv = match normalize_server_spec(&raw_srv) {
+            Ok(s) => s,
+            Err(err_msg) => {
+                failed += 1;
+                rows.push(serde_json::json!({
+                    "name": name,
+                    "mode": mode,
+                    "email": ident.email,
+                    "server": raw_srv,
+                    "status": "failed",
+                    "error": err_msg,
+                }));
+                continue;
+            }
+        };
+
+        let addr = if let Some(&cached) = resolved_addrs.get(&prof_srv) {
+            cached
+        } else {
+            match resolve_server_endpoint(&prof_srv, false).await {
+                Ok(a) => {
+                    resolved_addrs.insert(prof_srv.clone(), a);
+                    a
+                }
+                Err(err) => {
+                    failed += 1;
+                    rows.push(serde_json::json!({
+                        "name": name,
+                        "mode": mode,
+                        "email": ident.email,
+                        "server": prof_srv,
+                        "status": "failed",
+                        "error": err.to_string(),
+                    }));
+                    continue;
+                }
+            }
+        };
+
+        set_server_host(&extract_server_host(&prof_srv));
+        let path = format!("/v1/team/{id}");
+        match raw_http_req(addr, "PUT", &path, Some(token), Some(&patch_payload)).await {
+            Ok((200, _)) => {
+                synced += 1;
+                rows.push(serde_json::json!({
+                    "name": name,
+                    "mode": mode,
+                    "email": ident.email,
+                    "server": prof_srv,
+                    "status": "synced",
+                    "host_tag": target_host_tag,
+                }));
+            }
+            Ok((403, body)) if body.to_ascii_lowercase().contains("team") => {
+                skipped += 1;
+                rows.push(serde_json::json!({
+                    "name": name,
+                    "mode": mode,
+                    "email": ident.email,
+                    "server": prof_srv,
+                    "status": "skipped",
+                    "reason": "not_in_team",
+                }));
+            }
+            Ok((code, body)) => {
+                failed += 1;
+                rows.push(serde_json::json!({
+                    "name": name,
+                    "mode": mode,
+                    "email": ident.email,
+                    "server": prof_srv,
+                    "status": "failed",
+                    "error": format!("HTTP {code}: {body}"),
+                }));
+            }
+            Err(err) => {
+                failed += 1;
+                rows.push(serde_json::json!({
+                    "name": name,
+                    "mode": mode,
+                    "email": ident.email,
+                    "server": prof_srv,
+                    "status": "failed",
+                    "error": err.to_string(),
+                }));
+            }
+        }
+    }
+
+    if let Some(prev) = prev_server_host {
+        set_server_host(&prev);
+    }
+
+    let total = rows.len();
+    Ok((
+        serde_json::json!({
+            "profiles_dir": profiles_root.to_string_lossy(),
+            "target_host_tag": target_host_tag,
+            "total": total,
+            "synced": synced,
+            "skipped": skipped,
+            "failed": failed,
+            "profiles": rows,
+        }),
+        failed,
+    ))
+}
+
+async fn cmd_config_async(
+    act: &str,
+    positionals: &[String],
+    args: &[String],
+) -> Result<(serde_json::Value, usize), Box<dyn std::error::Error + Send + Sync>> {
+    let (_cfg_path, cfg, mut out, effective_host_label) =
+        apply_config_action(act, positionals, args)?;
+    let wants_sync = args.iter().any(|a| a == "--sync");
+    let mut sync_failed = 0usize;
+    if wants_sync && matches!(act, "set-host-label" | "unset-host-label") {
+        let cli_server = flag_val(args, "--server");
+        let (sync_summary, failed) =
+            sync_host_label_to_profiles(&cfg, &effective_host_label, cli_server.as_deref())
+                .await?;
+        sync_failed = failed;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("sync".to_string(), sync_summary);
+        }
+    }
+    Ok((out, sync_failed))
 }
 
 fn resolve_profile_lock_server_and_addr(
@@ -17279,6 +17760,355 @@ mod tests {
         let claimed_after = read_identity_readonly(&resume_cfg).unwrap();
         assert_eq!(claimed_after.id, Some(9201));
         assert_eq!(claimed_after.server.as_deref(), Some(bound_claim_srv.as_str()));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn test_v0121_global_host_label_validation_precedence_and_shared_fallback() {
+        let _env_lock = PREFLIGHT_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        struct V0121EnvGuard {
+            saved: Vec<(&'static str, Option<String>)>,
+        }
+        impl V0121EnvGuard {
+            fn enter() -> Self {
+                let keys = ["AGPOP_HOME", "AGPOP_HOST_LABEL"];
+                let saved = keys
+                    .iter()
+                    .map(|&k| {
+                        let old = std::env::var(k).ok();
+                        std::env::remove_var(k);
+                        (k, old)
+                    })
+                    .collect();
+                Self { saved }
+            }
+            fn set(&self, k: &str, v: &str) {
+                std::env::set_var(k, v);
+            }
+        }
+        impl Drop for V0121EnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in &self.saved {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let _guard = V0121EnvGuard::enter();
+        let ws = std::env::temp_dir().join(format!(
+            "agpop_v0121_unit_{}_{}",
+            std::process::id(),
+            OsRng.next_u64()
+        ));
+        let agpop_home = ws.join("agpop_home");
+        let shared_home = ws.join("shared_home_agpop");
+        fs::create_dir_all(&agpop_home).unwrap();
+        fs::create_dir_all(&shared_home).unwrap();
+        _guard.set("AGPOP_HOME", agpop_home.to_str().unwrap());
+
+        // 1. CLI arg validation for `set-host-label` / `unset-host-label` / `--sync`
+        assert!(validate_subcommand_args(
+            "config",
+            &[
+                "agpop".into(),
+                "config".into(),
+                "set-host-label".into(),
+                "mac-studio".into()
+            ]
+        )
+        .is_ok());
+        assert!(validate_subcommand_args(
+            "config",
+            &[
+                "agpop".into(),
+                "config".into(),
+                "set-host-label".into(),
+                "--host-label".into(),
+                "mac-studio".into(),
+                "--sync".into(),
+                "--server".into(),
+                "127.0.0.1:8080".into()
+            ]
+        )
+        .is_ok());
+        assert!(validate_subcommand_args(
+            "config",
+            &["agpop".into(), "config".into(), "unset-host-label".into(), "--sync".into()]
+        )
+        .is_ok());
+        // `--server` without `--sync` is rejected
+        assert!(validate_subcommand_args(
+            "config",
+            &[
+                "agpop".into(),
+                "config".into(),
+                "set-host-label".into(),
+                "mac-studio".into(),
+                "--server".into(),
+                "127.0.0.1:8080".into()
+            ]
+        )
+        .is_err());
+        assert!(validate_subcommand_args(
+            "config",
+            &[
+                "agpop".into(),
+                "config".into(),
+                "unset-host-label".into(),
+                "--server".into(),
+                "127.0.0.1:8080".into()
+            ]
+        )
+        .is_err());
+        // Both positional and `--host-label` is rejected
+        assert!(validate_subcommand_args(
+            "config",
+            &[
+                "agpop".into(),
+                "config".into(),
+                "set-host-label".into(),
+                "a".into(),
+                "--host-label".into(),
+                "b".into()
+            ]
+        )
+        .is_err());
+        // `--sync` / `--host-label` rejected on unrelated config actions
+        assert!(validate_subcommand_args(
+            "config",
+            &["agpop".into(), "config".into(), "show".into(), "--sync".into()]
+        )
+        .is_err());
+        assert!(validate_subcommand_args(
+            "config",
+            &[
+                "agpop".into(),
+                "config".into(),
+                "set-server".into(),
+                "mail.example.com".into(),
+                "--host-label".into(),
+                "mac-studio".into()
+            ]
+        )
+        .is_err());
+
+        // 2. Strict charset/length validation before persisting `config.json`
+        let cfg_file = agpop_home.join("config.json");
+        let too_long = "a".repeat(33);
+        for bad in ["主力Mac", "mac studio", "-mac", "", "   ", too_long.as_str()] {
+            let err = cmd_config(
+                "set-host-label",
+                &["set-host-label".into(), bad.into()],
+                &[
+                    "agpop".into(),
+                    "config".into(),
+                    "set-host-label".into(),
+                    bad.into(),
+                ],
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(!err.is_empty());
+            assert!(
+                !cfg_file.exists(),
+                "invalid host-label '{bad}' must fail before creating config.json"
+            );
+        }
+
+        // Valid set-host-label writes config.json and reports `config_json` source
+        let set_res = cmd_config(
+            "set-host-label",
+            &["set-host-label".into(), "mac-studio".into()],
+            &[
+                "agpop".into(),
+                "config".into(),
+                "set-host-label".into(),
+                "mac-studio".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(set_res["changed"], true);
+        assert_eq!(set_res["default_host_label"], "mac-studio");
+        assert_eq!(set_res["effective_host_label"], "mac-studio");
+        assert_eq!(set_res["effective_host_label_source"], "config_json");
+
+        // Idempotent repeat does not report changed
+        let repeat_res = cmd_config(
+            "set-host-label",
+            &["set-host-label".into(), "mac-studio".into()],
+            &[
+                "agpop".into(),
+                "config".into(),
+                "set-host-label".into(),
+                "mac-studio".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(repeat_res["changed"], false);
+
+        // Fail-closed parse when config.json contains invalid default_host_label
+        let bad_json = serde_json::json!({
+            "schema_version": 1,
+            "default_host_label": "bad label with space"
+        })
+        .to_string();
+        assert!(parse_and_validate_global_client_config(&bad_json, &cfg_file).is_err());
+
+        // 3. Full 5-tier priority chain in team card builder
+        let fallback_tag = compute_local_host_tag();
+        let c5 = build_cli_team_card_patch_with_host_defaults_and_config(
+            None, true, false, false, None, &[], &[], false, None, None, None,
+        )
+        .unwrap();
+        assert_eq!(c5.host_tag.as_deref(), Some(fallback_tag.as_str()));
+
+        let c4 = build_cli_team_card_patch_with_host_defaults_and_config(
+            None,
+            true,
+            false,
+            false,
+            None,
+            &[],
+            &[],
+            false,
+            None,
+            None,
+            Some("cfg-box"),
+        )
+        .unwrap();
+        assert_eq!(c4.host_tag.as_deref(), Some("cfg-box"));
+
+        let c3 = build_cli_team_card_patch_with_host_defaults_and_config(
+            None,
+            true,
+            false,
+            false,
+            None,
+            &[],
+            &[],
+            false,
+            None,
+            Some("mailbox-box"),
+            Some("cfg-box"),
+        )
+        .unwrap();
+        assert_eq!(c3.host_tag.as_deref(), Some("mailbox-box"));
+
+        let c2 = build_cli_team_card_patch_with_host_defaults_and_config(
+            None,
+            true,
+            false,
+            false,
+            None,
+            &[],
+            &[],
+            false,
+            Some("env-box"),
+            Some("mailbox-box"),
+            Some("cfg-box"),
+        )
+        .unwrap();
+        assert_eq!(c2.host_tag.as_deref(), Some("env-box"));
+
+        let c1 = build_cli_team_card_patch_with_host_defaults_and_config(
+            None,
+            true,
+            false,
+            false,
+            Some("cli-box"),
+            &[],
+            &[],
+            false,
+            Some("env-box"),
+            Some("mailbox-box"),
+            Some("cfg-box"),
+        )
+        .unwrap();
+        assert_eq!(c1.host_tag.as_deref(), Some("cli-box"));
+
+        // 4. Shared-home fallback resolution & robustness (corrupted / symlink / equal path)
+        fs::write(
+            shared_home.join("config.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "default_host_label": "shared-mac"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_default_host_label_with_shared_fallback(
+                Some("local-mac"),
+                Some(&agpop_home),
+                Some(&shared_home),
+            ),
+            Some(("local-mac".to_string(), "config_json"))
+        );
+        assert_eq!(
+            resolve_default_host_label_with_shared_fallback(
+                None,
+                Some(&agpop_home),
+                Some(&shared_home),
+            ),
+            Some(("shared-mac".to_string(), "shared_config_json"))
+        );
+        // Same path never loops or reads again when primary is None
+        assert_eq!(
+            resolve_default_host_label_with_shared_fallback(
+                None,
+                Some(&shared_home),
+                Some(&shared_home),
+            ),
+            None
+        );
+        // Corrupted shared config gracefully returns None without failing
+        fs::write(shared_home.join("config.json"), "{not-json").unwrap();
+        assert_eq!(
+            resolve_default_host_label_with_shared_fallback(
+                None,
+                Some(&agpop_home),
+                Some(&shared_home),
+            ),
+            None
+        );
+        #[cfg(unix)]
+        {
+            let real_shared = ws.join("real_shared.json");
+            fs::write(
+                &real_shared,
+                r#"{"schema_version":1,"default_host_label":"symlink-target"}"#,
+            )
+            .unwrap();
+            let _ = fs::remove_file(shared_home.join("config.json"));
+            std::os::unix::fs::symlink(&real_shared, shared_home.join("config.json")).unwrap();
+            assert_eq!(
+                resolve_default_host_label_with_shared_fallback(
+                    None,
+                    Some(&agpop_home),
+                    Some(&shared_home),
+                ),
+                None
+            );
+        }
+
+        // Clean unset restores machine_id_or_fallback
+        let unset_res = cmd_config(
+            "unset-host-label",
+            &["unset-host-label".into()],
+            &["agpop".into(), "config".into(), "unset-host-label".into()],
+        )
+        .unwrap();
+        assert_eq!(unset_res["changed"], true);
+        assert_eq!(unset_res["default_host_label"], serde_json::Value::Null);
+        assert_eq!(
+            unset_res["effective_host_label_source"],
+            "machine_id_or_fallback"
+        );
 
         let _ = fs::remove_dir_all(&ws);
     }

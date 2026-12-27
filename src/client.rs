@@ -25,7 +25,7 @@ use tokio::time::timeout;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
-pub const AGPOP_VERSION: &str = "0.12.0-beta";
+pub const AGPOP_VERSION: &str = "0.12.1-beta";
 pub const DEFAULT_SERVER_HOST: &str = "mail.sealedbyte.com";
 pub const DEFAULT_SERVER: &str = "mail.sealedbyte.com:443";
 pub const INBOX_OWNER_FILE: &str = ".inbox-owner";
